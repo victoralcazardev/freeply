@@ -10,6 +10,9 @@ const ACCOUNT: Account = {
   connectedAt: 0,
   needsReconnect: false,
   reconnectReason: null,
+  webhookSubscribed: null,
+  webhookCheckedAt: null,
+  webhookError: null,
 };
 
 const POST_ID = "17900000000000001";
