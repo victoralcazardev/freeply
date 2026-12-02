@@ -411,7 +411,7 @@ describe("approving a draft sends it inside the window", () => {
     // Exactly one call, addressed to the peer Meta gave us, with the text the
     // operator left in the box.
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toContain(`/${IG_USER_ID}/messages`);
+    expect(calls[0].url).toContain(`/v27.0/${IG_USER_ID}/messages`);
     expect(calls[0].body).toEqual({
       recipient: { id: "peer-1" },
       message: { text: "Gracias por responder, Ana." },

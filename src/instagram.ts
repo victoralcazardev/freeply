@@ -1,4 +1,4 @@
-const API_VERSION = "v23.0";
+const API_VERSION = "v27.0";
 const GRAPH_HOST = "https://graph.instagram.com";
 const OAUTH_HOST = "https://api.instagram.com";
 
