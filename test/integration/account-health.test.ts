@@ -152,6 +152,18 @@ describe("the daily subscription check", () => {
     });
   });
 
+  it("treats a subscription without the messages field as not subscribed", async () => {
+    // Prospect replies arrive only through `messages`: comments alone keep nothing alive.
+    stubMeta(() => subscribed(["comments", "messaging_postbacks"]));
+
+    await scheduled(DAILY);
+
+    expect((await exported()).account_health).toMatchObject({
+      needs_reconnect: true,
+      webhook_subscribed: false,
+    });
+  });
+
   it("records a check Meta refused without claiming the webhook is down", async () => {
     // A token Meta rejects is not the same claim as "Meta delivers nothing": the
     // reconnect is a human's call, and a transient failure must not send them to

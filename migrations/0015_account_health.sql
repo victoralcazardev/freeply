@@ -4,7 +4,7 @@
 -- must never ask the operator to reconnect a working account.
 --
 -- `webhook_subscribed` is the answer to GET /me/subscribed_apps: 1 when Meta
--- still lists the `comments` field for this account, 0 when it lists nothing.
+-- still lists both `comments` and `messages` for this account, 0 otherwise.
 -- `webhook_checked_at` is when that answer was given. `webhook_check_error` is
 -- the reason a check failed, kept so the export can say what went wrong instead
 -- of reporting silence.

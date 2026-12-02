@@ -241,8 +241,9 @@ export async function areWebhooksSubscribed(
     return { ok: false, error: `${res.status}: ${describe(body.error) ?? raw.slice(0, 200)}` };
   }
 
+  // Comments feed the campaigns and messages feed prospect replies: losing either one is silent.
   const subscribed = (body.data ?? []).some((entry) =>
-    (entry.subscribed_fields ?? []).includes("comments"),
+    ["comments", "messages"].every((field) => (entry.subscribed_fields ?? []).includes(field)),
   );
   return { ok: true, subscribed };
 }
