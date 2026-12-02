@@ -180,7 +180,7 @@ export async function checkAccountSubscriptions(env: Env, now = Date.now()): Pro
       checkedAt: now,
     });
     if (!result.subscribed) {
-      console.error(`webhook check: ${label} is not subscribed to comments`);
+      console.error(`webhook check: ${label} is not subscribed to both comments and messages`);
     }
   }
 }

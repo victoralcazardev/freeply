@@ -164,6 +164,30 @@ describe("the daily subscription check", () => {
     });
   });
 
+  it("keeps a confirmed missing subscription through a later failed check", async () => {
+    stubMeta(() => subscribed([]));
+    await scheduled(DAILY);
+
+    stubMeta(() => graph(500, { error: { code: 2, message: "Service temporarily unavailable" } }));
+    await scheduled(DAILY);
+
+    expect((await exported()).account_health).toMatchObject({
+      needs_reconnect: true,
+      webhook_subscribed: false,
+    });
+  });
+
+  it("treats an answer without a data list as a failed check, not a missing subscription", async () => {
+    stubMeta(() => graph(200, { unexpected: true }));
+
+    await scheduled(DAILY);
+
+    expect((await exported()).account_health).toMatchObject({
+      needs_reconnect: false,
+      webhook_subscribed: null,
+    });
+  });
+
   it("records a check Meta refused without claiming the webhook is down", async () => {
     // A token Meta rejects is not the same claim as "Meta delivers nothing": the
     // reconnect is a human's call, and a transient failure must not send them to

@@ -388,8 +388,8 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 **`account_health` is the sending account's health, once per export.**
 `{"needs_reconnect", "reason", "token_expires_at", "webhook_subscribed", "checked_at"}`.
 `webhook_subscribed` is what the daily `GET /me/subscribed_apps` found — `true`, `false`
-when Meta lists no `comments` subscription, or `null` when the check itself could not be
-made — and `checked_at` is when. `needs_reconnect` is true when the token lapsed or Meta
+when Meta does not list both `comments` and `messages`, or `null` when the check itself could
+not be made (a failed check keeps an earlier confirmed `false`) — and `checked_at` is when. `needs_reconnect` is true when the token lapsed or Meta
 no longer delivers for the account, and `reason` says which. The sending account is the
 account of the newest prospect thread, so a single-instance always reports the one it has.
 

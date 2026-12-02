@@ -207,9 +207,9 @@ export const ICE_BREAKER_PREFIX = "freeply:";
 /**
  * Whether Meta still lists a webhook subscription for this account.
  *
- * `comments` is the field without which the product does nothing at all, so it
- * is the one whose presence decides the answer. Subscriptions can be dropped
- * without anything failing — no comment arrives, so nothing errors — which is
+ * `comments` (campaigns) and `messages` (prospect replies) must both be listed
+ * in the same subscription for the answer to be yes. Subscriptions can be dropped
+ * without anything failing — nothing arrives, so nothing errors — which is
  * why the daily cron records this instead of waiting for the silence to be
  * noticed.
  *
@@ -241,8 +241,13 @@ export async function areWebhooksSubscribed(
     return { ok: false, error: `${res.status}: ${describe(body.error) ?? raw.slice(0, 200)}` };
   }
 
+  // An answer without a data list says nothing about the subscription.
+  if (!Array.isArray(body.data)) {
+    return { ok: false, error: `unexpected answer: ${raw.slice(0, 200)}` };
+  }
+
   // Comments feed the campaigns and messages feed prospect replies: losing either one is silent.
-  const subscribed = (body.data ?? []).some((entry) =>
+  const subscribed = body.data.some((entry) =>
     ["comments", "messages"].every((field) => (entry.subscribed_fields ?? []).includes(field)),
   );
   return { ok: true, subscribed };

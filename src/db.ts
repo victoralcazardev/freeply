@@ -361,12 +361,14 @@ export async function recordAccountHealth(
   igUserId: string,
   h: { webhookSubscribed: boolean | null; error: string | null; checkedAt: number },
 ): Promise<void> {
+  // A failed check (null) keeps a confirmed "missing" (0): only a working check clears it.
   const subscribed =
     h.webhookSubscribed === null ? null : h.webhookSubscribed ? 1 : 0;
   await db
     .prepare(
       `UPDATE accounts
-       SET webhook_subscribed = ?, webhook_checked_at = ?, webhook_check_error = ?
+       SET webhook_subscribed = COALESCE(?, CASE WHEN webhook_subscribed = 0 THEN 0 END),
+           webhook_checked_at = ?, webhook_check_error = ?
        WHERE ig_user_id = ?`,
     )
     .bind(subscribed, h.checkedAt, h.error === null ? null : h.error.slice(0, 300), igUserId)
