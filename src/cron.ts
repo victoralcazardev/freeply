@@ -1,16 +1,22 @@
 /**
  * Everything that runs without a request behind it.
  *
- * Two jobs, both of which fail silently if nobody does them: keeping access
- * tokens alive past their 60-day life, and finding the comments whose webhook
- * never arrived. Meta retries a failed delivery for a while and then stops, and
- * a private reply can't be sent more than 7 days after the comment — so a
- * dropped webhook is a lead that expires rather than one that waits.
+ * Three jobs, all of which fail silently if nobody does them: keeping access
+ * tokens alive past their 60-day life, checking that Meta still delivers each
+ * account's webhooks, and finding the comments whose webhook never arrived. Meta
+ * retries a failed delivery for a while and then stops, and a private reply
+ * can't be sent more than 7 days after the comment — so a dropped webhook is a
+ * lead that expires rather than one that waits.
  */
 
 import * as db from "./db";
 import { type CommentEvent, type Env, handleComment, matchesKeyword } from "./index";
-import { listRecentComments, listRecentMedia, refreshLongLivedToken } from "./instagram";
+import {
+  areWebhooksSubscribed,
+  listRecentComments,
+  listRecentMedia,
+  refreshLongLivedToken,
+} from "./instagram";
 
 const DAY_MS = 86_400_000;
 
@@ -54,6 +60,9 @@ const MAX_RECOVERY_FAILURES = 3;
 export async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
   if (controller.cron === TOKEN_REFRESH_CRON) {
     await refreshTokens(env);
+    // After the refresh, so the check spends the token that is good now. Both
+    // run once a day: one Graph call per account is what this is worth.
+    await checkAccountSubscriptions(env);
     return;
   }
   await reconcile(env);
@@ -117,6 +126,61 @@ export async function refreshTokens(env: Env): Promise<void> {
       console.error(`token refresh: ${label} refused — ${result.error}`);
     } else {
       console.error(`token refresh: ${label} failed, retrying tomorrow — ${result.error}`);
+    }
+  }
+}
+
+/* ------------------------------------------------------- webhook health (S4) */
+
+/**
+ * Asks each account what Meta says it is delivering for, and records it.
+ *
+ * Authorizing an account does not subscribe it, and Meta can drop a
+ * subscription later without telling anyone: the symptom is silence, which looks
+ * exactly like nobody commenting. This is the read that says so — `GET
+ * /me/subscribed_apps`, not the app-level endpoint that answers an empty array
+ * even when everything is correct.
+ *
+ * An account already flagged for reconnection is not asked: a human has to
+ * replace that token, and a call a day until then only fills the log. Each
+ * account is checked on its own, so one refusal does not hide the others.
+ */
+export async function checkAccountSubscriptions(env: Env, now = Date.now()): Promise<void> {
+  for (const account of await db.listAccounts(env.DB)) {
+    if (account.needsReconnect) continue;
+    const label = `@${account.username}`;
+
+    const token = await db.getAccountToken(env.DB, env.ENCRYPTION_KEY, account.igUserId);
+    if (!token) {
+      await db.recordAccountHealth(env.DB, account.igUserId, {
+        webhookSubscribed: null,
+        error: "stored token could not be decrypted",
+        checkedAt: now,
+      });
+      console.error(`webhook check: ${label} token won't decrypt — reconnect required`);
+      continue;
+    }
+
+    const result = await areWebhooksSubscribed(token);
+    if (!result.ok) {
+      // Nothing is claimed about the subscription: a refused token and a broken
+      // webhook are different problems with different fixes.
+      await db.recordAccountHealth(env.DB, account.igUserId, {
+        webhookSubscribed: null,
+        error: result.error,
+        checkedAt: now,
+      });
+      console.error(`webhook check: ${label} could not be made — ${result.error}`);
+      continue;
+    }
+
+    await db.recordAccountHealth(env.DB, account.igUserId, {
+      webhookSubscribed: result.subscribed,
+      error: null,
+      checkedAt: now,
+    });
+    if (!result.subscribed) {
+      console.error(`webhook check: ${label} is not subscribed to comments`);
     }
   }
 }

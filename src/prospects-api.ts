@@ -215,6 +215,23 @@ function presentThread(t: db.ProspectThreadDetail) {
   };
 }
 
+/**
+ * The sending account's health, as the CLI reads it (S4).
+ *
+ * One object with a fixed shape, nulls included, so the CLI never has to tell
+ * "not there" from "could not be checked". With no account connected everything
+ * is null: there is nothing to warn about and nothing to reconnect.
+ */
+function presentAccountHealth(h: db.AccountHealth | null) {
+  return {
+    needs_reconnect: h?.needsReconnect ?? false,
+    reason: h?.reason ?? null,
+    token_expires_at: h?.tokenExpiresAt ?? null,
+    webhook_subscribed: h?.webhookSubscribed ?? null,
+    checked_at: h?.checkedAt ?? null,
+  };
+}
+
 function presentDraft(d: db.ProspectDraft) {
   return {
     draft_id: d.draftId,
@@ -516,5 +533,8 @@ async function exportState(env: Env, url: URL): Promise<Response> {
     threads: threads.map(presentThread),
     messages: messages.map(presentMessageMeta),
     drafts: drafts.map(presentDraft),
+    // Top-level, not per thread: a token or a webhook is the account's, and the
+    // CLI needs to say so once rather than against every lead.
+    account_health: presentAccountHealth(await db.sendingAccountHealth(env.DB)),
   });
 }

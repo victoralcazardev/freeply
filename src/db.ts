@@ -8,6 +8,11 @@ export interface Account {
   /** The refresh cron gave up; only re-authorizing by hand will fix it. */
   needsReconnect: boolean;
   reconnectReason: string | null;
+  /** What the daily check last found out — see `recordAccountHealth`. */
+  webhookSubscribed: boolean | null;
+  webhookCheckedAt: number | null;
+  /** Why the check could not be made; null when it was. */
+  webhookError: string | null;
 }
 
 export interface Campaign {
@@ -144,7 +149,12 @@ export async function upsertAccount(
          token_expires_at = excluded.token_expires_at,
          last_refreshed_at = excluded.last_refreshed_at,
          needs_reconnect = 0,
-         reconnect_reason = NULL`,
+         reconnect_reason = NULL,
+         -- A fresh grant carries a fresh subscription (the callback subscribes
+         -- it), so the previous check describes a token that no longer exists.
+         webhook_subscribed = NULL,
+         webhook_checked_at = NULL,
+         webhook_check_error = NULL`,
     )
     .bind(account.igUserId, account.username, encrypted, expiresAt, now, now)
     .run();
@@ -309,7 +319,8 @@ export async function listAccounts(db: D1Database): Promise<Account[]> {
   const { results } = await db
     .prepare(
       `SELECT ig_user_id, username, token_expires_at, connected_at,
-              needs_reconnect, reconnect_reason
+              needs_reconnect, reconnect_reason,
+              webhook_subscribed, webhook_checked_at, webhook_check_error
        FROM accounts ORDER BY username`,
     )
     .all<{
@@ -319,6 +330,9 @@ export async function listAccounts(db: D1Database): Promise<Account[]> {
       connected_at: number;
       needs_reconnect: number;
       reconnect_reason: string | null;
+      webhook_subscribed: number | null;
+      webhook_checked_at: number | null;
+      webhook_check_error: string | null;
     }>();
 
   return results.map((r) => ({
@@ -328,7 +342,99 @@ export async function listAccounts(db: D1Database): Promise<Account[]> {
     connectedAt: r.connected_at,
     needsReconnect: r.needs_reconnect === 1,
     reconnectReason: r.reconnect_reason,
+    webhookSubscribed: r.webhook_subscribed === null ? null : r.webhook_subscribed === 1,
+    webhookCheckedAt: r.webhook_checked_at,
+    webhookError: r.webhook_check_error,
   }));
+}
+
+/**
+ * What the daily check found, on the account row.
+ *
+ * `webhookSubscribed` is a tri-state on purpose: true and false are what Meta
+ * answered, and null means the check itself could not be made. Reading null as
+ * "unsubscribed" would send the operator to reconnect a working account over a
+ * transient Graph failure.
+ */
+export async function recordAccountHealth(
+  db: D1Database,
+  igUserId: string,
+  h: { webhookSubscribed: boolean | null; error: string | null; checkedAt: number },
+): Promise<void> {
+  const subscribed =
+    h.webhookSubscribed === null ? null : h.webhookSubscribed ? 1 : 0;
+  await db
+    .prepare(
+      `UPDATE accounts
+       SET webhook_subscribed = ?, webhook_checked_at = ?, webhook_check_error = ?
+       WHERE ig_user_id = ?`,
+    )
+    .bind(subscribed, h.checkedAt, h.error === null ? null : h.error.slice(0, 300), igUserId)
+    .run();
+}
+
+/** What `/api/prospects/export` reports about the sending account (S4). */
+export interface AccountHealth {
+  needsReconnect: boolean;
+  reason: string | null;
+  tokenExpiresAt: number | null;
+  webhookSubscribed: boolean | null;
+  checkedAt: number | null;
+}
+
+/** What the export says when Meta lists no comment subscription at all. */
+const WEBHOOK_MISSING_REASON = "webhook subscription is missing";
+
+/**
+ * The health of the account the prospect pipeline sends from.
+ *
+ * That is the account whose conversation the CLI is working on — the one of the
+ * newest thread — because it is the account a send would go out from. With no
+ * thread yet it is the account a new thread would be registered to, the first by
+ * name. Null means no account is connected, and the export reports nulls rather
+ * than inventing a health.
+ *
+ * An account Meta no longer delivers for needs the same thing an expired token
+ * needs — a reconnect — so both count as `needsReconnect` here. A check that
+ * merely failed is not that: it carries its error as the reason and leaves the
+ * decision to a human.
+ */
+export async function sendingAccountHealth(db: D1Database): Promise<AccountHealth | null> {
+  const row = await db
+    .prepare(
+      `SELECT a.token_expires_at, a.needs_reconnect, a.reconnect_reason,
+              a.webhook_subscribed, a.webhook_checked_at, a.webhook_check_error
+       FROM accounts a
+       LEFT JOIN (SELECT ig_user_id, MAX(COALESCE(last_outbound_at, last_inbound_at, created_at))
+                           AS last_touch
+                    FROM prospect_threads
+                   GROUP BY ig_user_id) t
+              ON t.ig_user_id = a.ig_user_id
+       ORDER BY t.last_touch IS NULL, t.last_touch DESC, a.username ASC
+       LIMIT 1`,
+    )
+    .first<{
+      token_expires_at: number | null;
+      needs_reconnect: number;
+      reconnect_reason: string | null;
+      webhook_subscribed: number | null;
+      webhook_checked_at: number | null;
+      webhook_check_error: string | null;
+    }>();
+  if (!row) return null;
+
+  const unsubscribed = row.webhook_subscribed === 0;
+  return {
+    needsReconnect: row.needs_reconnect === 1 || unsubscribed,
+    reason:
+      row.reconnect_reason ??
+      row.webhook_check_error ??
+      (unsubscribed ? WEBHOOK_MISSING_REASON : null),
+    tokenExpiresAt: row.token_expires_at,
+    webhookSubscribed:
+      row.webhook_subscribed === null ? null : row.webhook_subscribed === 1,
+    checkedAt: row.webhook_checked_at,
+  };
 }
 
 export async function deleteAccount(db: D1Database, igUserId: string): Promise<void> {

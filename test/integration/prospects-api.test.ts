@@ -941,7 +941,20 @@ describe("GET /api/prospects/export", () => {
     ]);
 
     const since = await call("GET", `/api/prospects/export?since=${now + HOUR}`);
-    expect(since.json).toEqual({ threads: [], messages: [], drafts: [] });
+    expect(since.json).toEqual({
+      threads: [],
+      messages: [],
+      drafts: [],
+      // The sending account's health travels with every export (S4). Nothing
+      // has run the daily check in this suite, so the nulls say exactly that.
+      account_health: {
+        needs_reconnect: false,
+        reason: null,
+        token_expires_at: expect.any(Number),
+        webhook_subscribed: null,
+        checked_at: null,
+      },
+    });
   });
 
   it("rejects a since that is not an epoch-millisecond integer", async () => {

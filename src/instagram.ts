@@ -204,6 +204,49 @@ export const WEBHOOK_FIELDS = ["comments", "messages", "messaging_postbacks"] as
  */
 export const ICE_BREAKER_PREFIX = "freeply:";
 
+/**
+ * Whether Meta still lists a webhook subscription for this account.
+ *
+ * `comments` is the field without which the product does nothing at all, so it
+ * is the one whose presence decides the answer. Subscriptions can be dropped
+ * without anything failing — no comment arrives, so nothing errors — which is
+ * why the daily cron records this instead of waiting for the silence to be
+ * noticed.
+ *
+ * Unlike `/{app-id}/subscriptions`, which answers an empty array even when
+ * everything is correct, this is a read of the account's own subscription.
+ */
+export async function areWebhooksSubscribed(
+  accessToken: string,
+): Promise<{ ok: true; subscribed: boolean } | { ok: false; error: string }> {
+  const url = new URL(`${GRAPH_HOST}/${API_VERSION}/me/subscribed_apps`);
+  url.searchParams.set("access_token", accessToken);
+
+  let res: Response;
+  try {
+    res = await fetch(url);
+  } catch (cause) {
+    return { ok: false, error: `network: ${cause}` };
+  }
+
+  const raw = await res.text();
+  let body: { data?: Array<{ subscribed_fields?: string[] }>; error?: GraphError };
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: `non-JSON (${res.status}): ${raw.slice(0, 200)}` };
+  }
+
+  if (!res.ok || body.error) {
+    return { ok: false, error: `${res.status}: ${describe(body.error) ?? raw.slice(0, 200)}` };
+  }
+
+  const subscribed = (body.data ?? []).some((entry) =>
+    (entry.subscribed_fields ?? []).includes("comments"),
+  );
+  return { ok: true, subscribed };
+}
+
 export async function subscribeToComments(
   accessToken: string,
   fields: readonly string[] = WEBHOOK_FIELDS,

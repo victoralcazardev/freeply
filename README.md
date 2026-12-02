@@ -384,7 +384,16 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 | `POST /api/prospects/drafts` | Leave a draft for the mobile page (`draft_id`, `lead_id`, `kind` = `m1`/`reply`, `text`, `base_version`; optional `stage`, `variant_id`). Idempotent by `draft_id`: the same payload answers 200 `created: false`, a changed one is 409 `draft_conflict` |
 | `GET /api/prospects/work?limit=` | Enrolled threads whose latest message is the lead's, oldest wait first (limit 1–100, default 50), each with `expiring` from 20 h and `expired` past 24 h |
 | `POST /api/prospects/authorizations` | Record the autopilot gate result for one draft (`draft_id`, `category`, `expires_at`, optional `gate_reason`). An **upsert on `(draft_id, category)`**: a repeated pass rewrites the row instead of adding one, answers 200 `created: false`, and keeps the original `created_at` so the send delay does not restart |
-| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at` and `close_reason`), message metadata, drafts and the authorizations that still stand (`since` is epoch ms; 0 means all) |
+| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at` and `close_reason`), message metadata, drafts and `account_health` (`since` is epoch ms; 0 means all) |
+
+**`account_health` is the sending account's health, once per export.**
+`{"needs_reconnect", "reason", "token_expires_at", "webhook_subscribed", "checked_at"}`.
+`webhook_subscribed` is what the daily `GET /me/subscribed_apps` found — `true`, `false`
+when Meta lists no `comments` subscription, or `null` when the check itself could not be
+made — and `checked_at` is when. `needs_reconnect` is true when the token lapsed or Meta
+no longer delivers for the account, and `reason` says which. The sending account is the
+one of the newest prospect thread, so a single-account instance always reports the one it
+has.
 
 **Message text is not in the export.** The board and the session summary need activity,
 not what anyone said, so messages carry `mid`, direction, origin and timestamps only.
@@ -577,7 +586,8 @@ Meta → POST /webhook
 
 cron, every 15 min  → poll for comments whose webhook never arrived, and
                       replay them through the same path
-cron, daily         → renew any access token inside a week of expiring
+cron, daily         → renew any access token inside a week of expiring, and
+                      record whether Meta still delivers each account's webhook
 ```
 
 The Durable Object exists for one reason: dedupe has to be correct under a burst. D1 is
