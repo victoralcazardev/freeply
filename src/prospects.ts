@@ -451,7 +451,8 @@ async function echoIsOurSend(
     const draft = await db.getProspectDraft(d1, draftId);
     if (!draft || draft.leadId !== thread.leadId) continue;
 
-    // An approval sends `decided_text`; an authorized draft sends its own text.
+    // The approval sends exactly `decided_text`; the draft's own text is only a
+    // fallback for a send from before approvals stored one.
     const sent = (draft.decidedText ?? "").trim() || draft.text;
     if (normalizeProspectText(sent) === echo) return true;
   }
@@ -540,8 +541,7 @@ export type DraftApproval =
  * graduation count reads: a draft sent as written graduates its stage, an edited
  * one does not. That write is check 4's evidence: the send path finds an
  * `approved` draft carrying this exact text, and re-reads it before every
- * attempt. A draft that never passed through here needs a current autopilot
- * authorization instead, and has none until the CLI writes one.
+ * attempt. A draft that never passed through here has no permission to send.
  */
 export async function approveProspectDraft(
   env: Env,

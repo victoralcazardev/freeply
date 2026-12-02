@@ -947,14 +947,6 @@ const toProspectMessage = (r: ProspectMessageRow): ProspectMessage => ({
   answeredAt: r.answered_at,
 });
 
-export interface ProspectAuthorization {
-  draftId: string;
-  category: string;
-  gateReason: string;
-  expiresAt: number;
-  createdAt: number;
-}
-
 export async function getProspectThread(
   db: D1Database,
   leadId: string,
@@ -1118,138 +1110,6 @@ export async function insertProspectDraft(
     .run();
 
   return (result.meta.changes ?? 0) > 0;
-}
-
-/**
- * Records the CLI's gate answer for one (draft, category).
- *
- * Upsert, not insert: the Pi is stateless and re-runs its `authorize` phase on
- * every pass, so an insert would add a row per pass and export a growing pile
- * that says nothing new. `created_at` is the moment autonomy was granted, and
- * the cron's human delay counts from it (`prospectAutopilotDueAt`); re-recording
- * the same grant keeps it, because restamping would push the send another three
- * to twelve minutes away on every pass and it would never become due. A row that
- * turns a refusal into a grant starts the clock now: there was no permission
- * before this pass, so there is no earlier moment to count from.
- */
-export async function upsertProspectAuthorization(
-  db: D1Database,
-  a: ProspectAuthorization,
-): Promise<{ created: boolean; authorization: ProspectAuthorization }> {
-  const updated = await db
-    .prepare(
-      `UPDATE prospect_authorizations
-       SET gate_reason = ?, expires_at = ?,
-           created_at = CASE WHEN gate_reason = '' AND ? = '' THEN created_at ELSE ? END
-       WHERE draft_id = ? AND category = ?`,
-    )
-    .bind(a.gateReason, a.expiresAt, a.gateReason, a.createdAt, a.draftId, a.category)
-    .run();
-
-  const created = (updated.meta.changes ?? 0) === 0;
-  if (created) {
-    await db
-      .prepare(
-        `INSERT INTO prospect_authorizations
-           (draft_id, category, gate_reason, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .bind(a.draftId, a.category, a.gateReason, a.expiresAt, a.createdAt)
-      .run();
-  }
-
-  const row = await db
-    .prepare(
-      `SELECT draft_id, category, gate_reason, expires_at, created_at
-       FROM prospect_authorizations
-       WHERE draft_id = ? AND category = ?
-       ORDER BY expires_at DESC, created_at DESC LIMIT 1`,
-    )
-    .bind(a.draftId, a.category)
-    .first<ProspectAuthorizationRow>();
-  if (!row) throw new Error(`prospect authorization ${a.draftId}/${a.category} vanished after upsert`);
-
-  return { created, authorization: toProspectAuthorization(row) };
-}
-
-interface ProspectAuthorizationRow {
-  draft_id: string;
-  category: string;
-  gate_reason: string;
-  expires_at: number;
-  created_at: number;
-}
-
-const toProspectAuthorization = (r: ProspectAuthorizationRow): ProspectAuthorization => ({
-  draftId: r.draft_id,
-  category: r.category,
-  gateReason: r.gate_reason,
-  expiresAt: r.expires_at,
-  createdAt: r.created_at,
-});
-
-/**
- * The authorizations that still stand for these drafts, for the CLI's export.
- *
- * Only rows inside their expiry: an expired one is history, and the CLI re-runs
- * the gate on every pass rather than reading old answers. A refused row is
- * included — it is current, its `gate_reason` is not empty, and the Worker never
- * reads one as permission.
- */
-export async function prospectAuthorizationsFor(
-  db: D1Database,
-  draftIds: readonly string[],
-  now = Date.now(),
-): Promise<ProspectAuthorization[]> {
-  const authorizations: ProspectAuthorization[] = [];
-
-  for (const ids of chunk(draftIds)) {
-    const { results } = await db
-      .prepare(
-        `SELECT draft_id, category, gate_reason, expires_at, created_at
-         FROM prospect_authorizations
-         WHERE expires_at > ? AND draft_id IN (${ids.map(() => "?").join(", ")})
-         ORDER BY draft_id ASC, category ASC`,
-      )
-      .bind(now, ...ids)
-      .all<ProspectAuthorizationRow>();
-    authorizations.push(...results.map(toProspectAuthorization));
-  }
-
-  return authorizations;
-}
-
-/**
- * The autopilot permission that covers this draft right now, if any.
- *
- * A row whose gate refused (a non-empty `gate_reason`) is not permission: the
- * CLI records what the gate answered, and the Worker obeys it either way. The
- * newest still-valid row wins, so re-authorizing extends rather than conflicts.
- */
-export async function currentProspectAuthorization(
-  db: D1Database,
-  draftId: string,
-  now = Date.now(),
-): Promise<ProspectAuthorization | null> {
-  const row = await db
-    .prepare(
-      `SELECT draft_id, category, gate_reason, expires_at, created_at
-       FROM prospect_authorizations
-       WHERE draft_id = ? AND gate_reason = '' AND expires_at > ?
-       ORDER BY expires_at DESC LIMIT 1`,
-    )
-    .bind(draftId, now)
-    .first<ProspectAuthorizationRow>();
-
-  return row
-    ? {
-        draftId: row.draft_id,
-        category: row.category,
-        gateReason: row.gate_reason,
-        expiresAt: row.expires_at,
-        createdAt: row.created_at,
-      }
-    : null;
 }
 
 /* ------------------------------------------------------- prospect sending */
@@ -2170,79 +2030,6 @@ export async function closeUnansweredProspectThreads(
   return closed;
 }
 
-/**
- * A reply the autopilot may send: authorized, still waiting, and in a thread the
- * API can answer right now.
- *
- * The filters are what the cron may even consider, not the decision to send —
- * the five checks still run inside the Worker for every attempt. Two of them are
- * mirrored here on purpose: a thread outside the 24 h window, or one whose last
- * word is ours, can never pass them, and without this the cron would re-attempt
- * the same impossible draft every fifteen minutes for as long as the row lives.
- * Neither filter trusts the other: `checkProspectSend` re-reads D1 either way.
- */
-export interface ProspectAutopilotCandidate {
-  draft: ProspectDraft;
-  /** The account whose Durable Object owns this thread's claims and outbox. */
-  igUserId: string;
-  /** The thread's last outbound, for the five-minute spacing between sends. */
-  lastOutboundAt: number | null;
-  /**
-   * When the current authorization was granted — the moment the human delay
-   * runs from. A draft can be written hours before its stage graduates, and the
-   * wait that makes a send look human is the one since autonomy was given.
-   */
-  authorizedAt: number;
-}
-
-export async function prospectAutopilotCandidates(
-  db: D1Database,
-  now: number,
-  limit: number,
-): Promise<ProspectAutopilotCandidate[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT d.*, t.ig_user_id, t.last_outbound_at,
-              (SELECT a.created_at FROM prospect_authorizations a
-                WHERE a.draft_id = d.draft_id AND a.gate_reason = '' AND a.expires_at > ?
-                ORDER BY a.expires_at DESC, a.created_at DESC LIMIT 1) AS authorized_at
-       FROM prospect_drafts d
-       JOIN prospect_threads t ON t.lead_id = d.lead_id
-       WHERE d.kind = 'reply' AND d.status = 'waiting' AND t.state = 'enrolled'
-         AND t.last_inbound_at IS NOT NULL AND t.last_inbound_at > ?
-         AND (SELECT x.direction FROM prospect_messages x
-              WHERE x.lead_id = d.lead_id
-              ORDER BY x.sent_at DESC, x.mid DESC LIMIT 1) = 'in'
-         AND EXISTS (
-           SELECT 1 FROM prospect_authorizations a
-           WHERE a.draft_id = d.draft_id AND a.gate_reason = '' AND a.expires_at > ?)
-       ORDER BY d.created_at ASC, d.draft_id ASC
-       LIMIT ?`,
-    )
-    .bind(
-      now,
-      now - MESSAGE_WINDOW_MS,
-      now,
-      limit,
-    )
-    .all<
-      ProspectDraftRow & {
-        ig_user_id: string;
-        last_outbound_at: number | null;
-        authorized_at: number | null;
-      }
-    >();
-
-  return results.map((r) => ({
-    draft: toProspectDraft(r),
-    igUserId: r.ig_user_id,
-    lastOutboundAt: r.last_outbound_at,
-    // The EXISTS above guarantees a row; the column is the same read, kept
-    // nullable only because a correlated subquery is typed that way.
-    authorizedAt: r.authorized_at ?? r.created_at,
-  }));
-}
-
 /** D1 caps the bound parameters in one statement, so id lists go in chunks. */
 function chunk<T>(items: readonly T[], size = 90): T[][] {
   const chunks: T[][] = [];
@@ -2289,7 +2076,6 @@ export async function prospectExport(
   threads: ProspectThreadDetail[];
   messages: ProspectMessage[];
   drafts: ProspectDraft[];
-  authorizations: ProspectAuthorization[];
 }> {
   const { results } = await db
     .prepare(
@@ -2300,7 +2086,7 @@ export async function prospectExport(
     .all<ProspectThreadDetailRow>();
 
   const threads = results.map(toProspectThreadDetail);
-  if (threads.length === 0) return { threads, messages: [], drafts: [], authorizations: [] };
+  if (threads.length === 0) return { threads, messages: [], drafts: [] };
 
   const messages = await prospectMessagesFor(db, threads.map((t) => t.leadId));
   const drafts: ProspectDraft[] = [];
@@ -2317,12 +2103,7 @@ export async function prospectExport(
     drafts.push(...rows.map(toProspectDraft));
   }
 
-  const authorizations = await prospectAuthorizationsFor(
-    db,
-    drafts.map((d) => d.draftId),
-  );
-
-  return { threads, messages, drafts, authorizations };
+  return { threads, messages, drafts };
 }
 
 /* --------------------------------------------------------------- campaigns */

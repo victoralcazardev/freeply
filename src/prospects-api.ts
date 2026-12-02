@@ -231,16 +231,6 @@ function presentDraft(d: db.ProspectDraft) {
   };
 }
 
-function presentAuthorization(a: db.ProspectAuthorization) {
-  return {
-    draft_id: a.draftId,
-    category: a.category,
-    gate_reason: a.gateReason,
-    expires_at: a.expiresAt,
-    created_at: a.createdAt,
-  };
-}
-
 /** Only what the board and the session summary read — no message text. */
 function presentMessageMeta(m: db.ProspectMessage) {
   return {
@@ -267,9 +257,6 @@ export async function handleProspectsApi(
   if (path === "/api/prospects/expected-m1" && method === "POST") return registerM1(request, env);
   if (path === "/api/prospects/drafts" && method === "POST") return createDraft(request, env);
   if (path === "/api/prospects/work" && method === "GET") return work(env, url);
-  if (path === "/api/prospects/authorizations" && method === "POST") {
-    return authorize(request, env);
-  }
   if (path === "/api/prospects/export" && method === "GET") return exportState(env, url);
 
   return fail(404, "not_found");
@@ -504,47 +491,6 @@ async function work(env: Env, url: URL): Promise<Response> {
   });
 }
 
-/**
- * The CLI's autopilot gate result for one draft. The Worker reads the row before
- * sending and refuses without a current one; an empty `gate_reason` means the
- * gate passed.
- */
-async function authorize(request: Request, env: Env): Promise<Response> {
-  const body = await jsonBody(request);
-  if (body instanceof Response) return body;
-
-  const draftId = required(body.draft_id, "draft_id");
-  if (draftId instanceof Response) return draftId;
-  const category = required(body.category, "category");
-  if (category instanceof Response) return category;
-
-  if (body.gate_reason !== undefined && typeof body.gate_reason !== "string") {
-    return invalid("gate_reason", "must be a string");
-  }
-  const gateReason = (body.gate_reason ?? "").trim();
-
-  const expiresAt = integer(body.expires_at, "expires_at", 0);
-  if (expiresAt instanceof Response) return expiresAt;
-  if (expiresAt <= Date.now()) return invalid("expires_at", "must be in the future");
-
-  if (!(await db.getProspectDraft(env.DB, draftId))) return fail(404, "not_found");
-
-  // An upsert on (draft_id, category): the Pi re-runs this phase on every pass,
-  // and a row per pass would make the export grow without saying anything new.
-  const saved = await db.upsertProspectAuthorization(env.DB, {
-    draftId,
-    category,
-    gateReason,
-    expiresAt,
-    createdAt: Date.now(),
-  });
-
-  return json(
-    { authorization: presentAuthorization(saved.authorization), created: saved.created },
-    saved.created ? 201 : 200,
-  );
-}
-
 function sinceParam(url: URL): number | Response {
   const raw = url.searchParams.get("since");
   if (raw === null || raw === "") return 0;
@@ -565,13 +511,10 @@ async function exportState(env: Env, url: URL): Promise<Response> {
   const since = sinceParam(url);
   if (since instanceof Response) return since;
 
-  const { threads, messages, drafts, authorizations } = await db.prospectExport(env.DB, since);
+  const { threads, messages, drafts } = await db.prospectExport(env.DB, since);
   return json({
     threads: threads.map(presentThread),
     messages: messages.map(presentMessageMeta),
     drafts: drafts.map(presentDraft),
-    // Only the ones that still stand, so the CLI can tell what it already
-    // authorized instead of writing the same grant again on every pass.
-    authorizations: authorizations.map(presentAuthorization),
   });
 }

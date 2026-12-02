@@ -11,7 +11,7 @@ import type { ProspectBlockCode, ProspectSendOutcome } from "./prospects-send";
  * One of them is the follow-up queue (T19) for a thread the lead never answered:
  * a no-DM touch from day 3, one hand-sent DM from day 7, and a close at day 14
  * that the scheduled job performs. Both steps are marked here and neither sends
- * anything — the API and the autopilot have no path to a follow-up, because Meta
+ * anything — the API has no path to a follow-up, because Meta
  * gets a thread restricted for a second unprompted message.
  *
  * Every read here comes from `prospect_threads` by `lead_id`, so a conversation

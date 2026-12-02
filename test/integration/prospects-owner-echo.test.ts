@@ -1,7 +1,8 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as db from "../../src/db";
-import worker from "../../src/index";
+import worker, { type Env } from "../../src/index";
+import { approveProspectDraft } from "../../src/prospects";
 import { prospectClaimKey } from "../../src/prospects-send";
 import { FIXTURE_SECRETS, IG_USER_ID } from "../fixtures";
 
@@ -12,9 +13,9 @@ import { FIXTURE_SECRETS, IG_USER_ID } from "../fixtures";
  * is not one of our recorded API sends is the account talking to that lead —
  * the only way a message written by hand reaches the Worker at all. It has to
  * move the conversation version and retire every draft written before it, or
- * the autopilot would answer a message it never saw. An echo from a peer that is
- * not enrolled stays dropped exactly as in T4: nothing stored, nothing logged
- * with content in it.
+ * the send path would answer a message it never saw. An echo from a peer that
+ * is not enrolled stays dropped exactly as in T4: nothing stored, nothing
+ * logged with content in it.
  */
 
 const TOKEN = "test-api-token";
@@ -105,6 +106,27 @@ async function call(method: string, path: string, body?: unknown): Promise<Respo
   const response = await worker.fetch(request, apiEnv, ctx);
   await waitOnExecutionContext(ctx);
   return response;
+}
+
+interface Call {
+  url: string;
+}
+
+let calls: Call[] = [];
+
+const graph = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+/** Records every Graph call, so "nothing was sent" is an assertion. */
+function stubMeta(respond: () => Response = () => graph(200, { message_id: "mid_api" })) {
+  calls = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      calls.push({ url: input instanceof URL ? input.toString() : String(input) });
+      return respond();
+    }),
+  );
 }
 
 const handleFor = (leadId: string) => leadId.replace(/[^a-z0-9._]/g, ".").slice(0, 30);
@@ -467,6 +489,43 @@ describe("an echo on an enrolled thread", () => {
       ["mid_api_race", "api"],
     ]);
     expect((await draftRow("draft-1")).status).toBe("sent");
+  });
+
+  /**
+   * After a refusal the claim is kept so the send path can recognise its own
+   * retry, but it is not evidence the request reached Meta: Meta answered, and
+   * answered with a refusal. A message the operator types by hand that happens
+   * to match the queued draft is his, and the queue behind it has to go.
+   */
+  it("stores a hand-written message that matches a queued draft, and cancels the queue", async () => {
+    const now = Date.now();
+    await enrolledLead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
+    const told = "Te cuento cómo lo hacemos.";
+    await pushDraft({ draftId: "draft-1", text: told });
+    stubMeta(() =>
+      graph(429, { error: { code: 4, message: "Application request limit reached" } }),
+    );
+
+    // Aprobar: the send is throttled, so the draft stays approved behind a
+    // queued retry and its claim stays held.
+    const approved = await approveProspectDraft(apiEnv as Env, { draftId: "draft-1", text: told });
+    expect(approved).toMatchObject({ ok: true, send: { status: "queued" } });
+    expect(calls).toHaveLength(1);
+    expect(await account().pendingCommentIds()).toContain("draft-1");
+
+    // The operator opens the chat and writes the same thing himself, so the
+    // echo arrives with a mid no send of ours ever had.
+    await deliver(echo({ text: told, peerId: "peer-1", mid: "mid_owner_1", at: now + 1000 }));
+
+    const out = (await messages("lead-1")).filter((m) => m.direction === "out");
+    expect(out.find((m) => m.mid === "mid_owner_1")).toMatchObject({
+      direction: "out",
+      origin: "owner",
+      text: told,
+    });
+    expect((await draftRow("draft-1")).status).toBe("invalidated");
+    // The queued retry is settled, so it can never send that draft afterwards.
+    expect(await account().pendingCommentIds()).not.toContain("draft-1");
   });
 
   /**

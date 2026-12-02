@@ -5,7 +5,6 @@ import {
   PROSPECT_CAMPAIGN_ID,
   blockProspectSend,
   checkProspectSend,
-  prospectAutopilotOn,
   setProspectDraftStatus,
 } from "./prospects-send";
 
@@ -34,9 +33,9 @@ export interface SendJob {
    * opens by arriving. They fail differently and are worth telling apart in the
    * log, but they share every retry rule.
    *
-   * `prospect_reply` is the mobile page's approval (and, later, the autopilot
-   * cron): same outbox, same claim, same backoff, but its own five checks and
-   * its own rule for a request that never got an answer.
+   * `prospect_reply` is the mobile page's approval: same outbox, same claim,
+   * same backoff, but its own five checks and its own rule for a request that
+   * never got an answer.
    */
   kind: "private_reply" | "dm" | "prospect_reply";
   /** For a `prospect_reply`: the draft being sent, and the thread it answers.
@@ -73,12 +72,6 @@ export interface SendJob {
 interface SendEnv {
   DB: D1Database;
   ENCRYPTION_KEY: string;
-  /**
-   * The autopilot kill switch. Read again on every attempt, including the
-   * retries this object makes on its own alarm: autonomy can be withdrawn
-   * between the run that queued a draft and the moment it would be sent.
-   */
-  PROSPECT_AUTOPILOT?: string;
 }
 
 type OutboxRow = { job: string; attempts: number };
@@ -363,8 +356,8 @@ export class AccountDO extends DurableObject<SendEnv> {
    *
    * The checks re-read D1 here rather than trusting the job, because the whole
    * point of them is what is true *now*: between an approval and its second
-   * attempt the window can shut, the lead can write again, and the authorization
-   * can expire. A refusal releases the claim and settles the draft with its code.
+   * attempt the window can shut, or the lead can write again. A refusal releases
+   * the claim and settles the draft with its code.
    */
   private async attemptProspect(job: SendJob, attempts: number): Promise<string> {
     const draftId = job.draftId ?? job.commentId;
@@ -384,18 +377,6 @@ export class AccountDO extends DurableObject<SendEnv> {
       await blockProspectSend(this.env.DB, draftId, check.code);
       console.error(`prospect reply blocked (${check.code})`);
       return `blocked:${check.code}`;
-    }
-
-    // Autonomy can be withdrawn between the run that queued this attempt and the
-    // alarm that makes it, and this is the only place every attempt passes
-    // through. A person's approval is not affected: that is a decision, not a
-    // gate. Nothing is sent, the draft stays waiting for a person, and the retry
-    // is settled so the alarm stops coming back for it while the switch is off.
-    if (check.autopilot && !prospectAutopilotOn(this.env)) {
-      this.release(job.dedupeKey, job.commenterId);
-      this.forget(job);
-      console.error("prospect autopilot: switch is not on — attempt stopped");
-      return "blocked:no_approval";
     }
 
     const token = await db.getAccountToken(this.env.DB, this.env.ENCRYPTION_KEY, job.igUserId);

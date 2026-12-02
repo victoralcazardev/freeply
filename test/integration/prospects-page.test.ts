@@ -621,6 +621,41 @@ describe("GET /prospects", () => {
     expect(manual).not.toContain(`@${handleFor("lead-soon")}`);
   });
 
+  /**
+   * A thread nobody wrote a draft for still has to reach the person who can act
+   * on it: a wait that is running out is the CLI's problem, one that already ran
+   * out is a DM somebody sends by hand.
+   */
+  it("puts unanswered threads in manual with the wait that is left", async () => {
+    const now = Date.now();
+    for (const [leadId, waited] of [
+      ["lead-fresh", HOUR],
+      ["lead-warning", 21 * HOUR],
+      ["lead-late", 25 * HOUR],
+    ] as const) {
+      const thread = await enrolledLead({
+        leadId,
+        peerId: `peer-${leadId}`,
+        m1: "Hola, soy Víctor.",
+        at: now - waited - 2 * HOUR,
+      });
+      await leadsReplies({ thread, text: "Cuéntame más", at: now - waited });
+    }
+
+    const { html } = await getPage("/prospects");
+    const manual = section(html, "manual");
+
+    expect(manual).toContain(`@${handleFor("lead-warning")}`);
+    expect(manual).toContain("A punto de caducar");
+    expect(manual).toContain("hace 21 h");
+
+    expect(manual).toContain(`@${handleFor("lead-late")}`);
+    expect(manual).toContain("Fuera de ventana");
+
+    // A wait that still has hours left is the CLI's work, not a manual one.
+    expect(manual).not.toContain(`@${handleFor("lead-fresh")}`);
+  });
+
   it("asks whether an unknown send went out, with the two buttons that settle it", async () => {
     const now = Date.now();
     const enrolled = await enrolledLead({

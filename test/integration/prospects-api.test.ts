@@ -190,7 +190,6 @@ const ROUTES: Array<[string, string, unknown]> = [
   ["POST", "/api/prospects/expected-m1", { lead_id: "l", text: "Hola" }],
   ["POST", "/api/prospects/drafts", { draft_id: "d", lead_id: "l" }],
   ["GET", "/api/prospects/work", undefined],
-  ["POST", "/api/prospects/authorizations", { draft_id: "d", category: "c" }],
   ["GET", "/api/prospects/export", undefined],
 ];
 
@@ -799,6 +798,46 @@ describe("GET /api/prospects/work", () => {
     expect(fresh.inbound.age_seconds).toBeLessThan(3600 + 60);
   });
 
+  /**
+   * The two warning lines the CLI and the page read. Twenty hours is where a
+   * person still has time to answer by the API; past twenty-four the window is
+   * shut and only a hand-written message gets through.
+   */
+  it("marks a wait as expiring at 20 h and expired past 24 h", async () => {
+    const now = Date.now();
+    for (const [leadId, waited] of [
+      ["lead-fresh", HOUR],
+      ["lead-warning", 21 * HOUR],
+      ["lead-late", 25 * HOUR],
+    ] as const) {
+      await enroll({
+        leadId,
+        peerId: `peer-${leadId}`,
+        m1: "Hola, soy Víctor.",
+        at: now - waited - 2 * HOUR,
+      });
+      await deliver(
+        inbound({
+          peerId: `peer-${leadId}`,
+          text: "Cuéntame más",
+          mid: `mid_in_${leadId}`,
+          at: now - waited,
+        }),
+      );
+    }
+
+    const { status, json } = await call("GET", "/api/prospects/work");
+    expect(status).toBe(200);
+
+    const byLead = new Map(json.work.map((w: any) => [w.lead_id, w]));
+    expect(byLead.get("lead-fresh")).toMatchObject({ expiring: false, expired: false });
+    expect(byLead.get("lead-warning")).toMatchObject({ expiring: true, expired: false });
+    expect(byLead.get("lead-warning")).toMatchObject({
+      inbound: { age_seconds: expect.any(Number) },
+    });
+    expect(byLead.get("lead-late")).toMatchObject({ expiring: true, expired: true });
+  });
+
   it("never returns a thread that already has a draft for its current version", async () => {
     const now = Date.now();
     for (const leadId of ["lead-a", "lead-b"]) {
@@ -848,185 +887,6 @@ describe("GET /api/prospects/work", () => {
       status: 400,
       json: { error: "invalid_field", detail: "limit: must be an integer from 1 to 100" },
     });
-  });
-});
-
-describe("POST /api/prospects/authorizations", () => {
-  it("stores the autopilot authorization for a draft", async () => {
-    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
-    await call("POST", "/api/prospects/drafts", {
-      draft_id: "draft-1",
-      lead_id: "lead-1",
-      kind: "reply",
-      stage: "Filtro",
-      text: "Gracias por responder.",
-      base_version: 0,
-    });
-    const expiresAt = Date.now() + HOUR;
-
-    const r = await call("POST", "/api/prospects/authorizations", {
-      draft_id: "draft-1",
-      category: "copro_filter",
-      gate_reason: "",
-      expires_at: expiresAt,
-    });
-    expect(r.status).toBe(201);
-    expect(r.json.authorization).toMatchObject({
-      draft_id: "draft-1",
-      category: "copro_filter",
-      gate_reason: "",
-      expires_at: expiresAt,
-    });
-    expect(r.json.authorization.created_at).toBeGreaterThan(0);
-  });
-
-  it("answers 404 for an unknown draft and 400 for an expiry that is not a future timestamp", async () => {
-    expect(
-      (
-        await call("POST", "/api/prospects/authorizations", {
-          draft_id: "nope",
-          category: "copro_filter",
-          expires_at: Date.now() + HOUR,
-        })
-      ).status,
-    ).toBe(404);
-
-    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
-    await call("POST", "/api/prospects/drafts", {
-      draft_id: "draft-1",
-      lead_id: "lead-1",
-      kind: "reply",
-      text: "Gracias.",
-      base_version: 0,
-    });
-    expect(
-      await call("POST", "/api/prospects/authorizations", {
-        draft_id: "draft-1",
-        category: "copro_filter",
-        expires_at: "soon",
-      }),
-    ).toEqual({
-      status: 400,
-      json: { error: "invalid_field", detail: "expires_at: must be an integer >= 0" },
-    });
-  });
-
-  /** A registered thread with one waiting reply draft, ready to be authorized. */
-  async function authorizableDraft(): Promise<void> {
-    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
-    await call("POST", "/api/prospects/drafts", {
-      draft_id: "draft-1",
-      lead_id: "lead-1",
-      kind: "reply",
-      stage: "Filtro",
-      text: "Gracias por responder.",
-      base_version: 0,
-    });
-  }
-
-  it("upserts on (draft_id, category): a repeated pass rewrites one row and keeps its age", async () => {
-    await authorizableDraft();
-    const now = Date.now();
-    const authorize = (over: Record<string, unknown> = {}) =>
-      call("POST", "/api/prospects/authorizations", {
-        draft_id: "draft-1",
-        category: "copro_filter",
-        gate_reason: "",
-        expires_at: now + HOUR,
-        ...over,
-      });
-
-    const first = await authorize();
-    expect(first.status).toBe(201);
-    expect(first.json.created).toBe(true);
-
-    // The cron's human delay runs from the moment autonomy was granted, so age
-    // the row the way an earlier pass would have left it.
-    const grantedAt = now - HOUR;
-    await env.DB.prepare(`UPDATE prospect_authorizations SET created_at = ?`)
-      .bind(grantedAt)
-      .run();
-
-    const later = now + 3 * HOUR;
-    const again = await authorize({ expires_at: later });
-    expect(again.status).toBe(200);
-    expect(again.json.created).toBe(false);
-    expect(again.json.authorization).toMatchObject({
-      draft_id: "draft-1",
-      category: "copro_filter",
-      gate_reason: "",
-      expires_at: later,
-      // Not restamped: re-recording the grant on every pass would push the send
-      // another few minutes away each time, and the autopilot would never send.
-      created_at: grantedAt,
-    });
-
-    const rows = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM prospect_authorizations WHERE draft_id = ?`,
-    )
-      .bind("draft-1")
-      .first<{ n: number }>();
-    expect(rows?.n).toBe(1);
-
-    const exported = await call("GET", "/api/prospects/export");
-    expect(exported.json.authorizations).toEqual([
-      {
-        draft_id: "draft-1",
-        category: "copro_filter",
-        gate_reason: "",
-        expires_at: later,
-        created_at: grantedAt,
-      },
-    ]);
-  });
-
-  it("keeps one row per category, exports only current rows, and lets a refusal replace the grant", async () => {
-    await authorizableDraft();
-    const now = Date.now();
-    const authorize = (over: Record<string, unknown> = {}) =>
-      call("POST", "/api/prospects/authorizations", {
-        draft_id: "draft-1",
-        category: "copro_filter",
-        gate_reason: "",
-        expires_at: now + HOUR,
-        ...over,
-      });
-
-    expect((await authorize()).status).toBe(201);
-    expect((await authorize({ category: "copro_m2", expires_at: now + 2 * HOUR })).status).toBe(201);
-
-    // The gate now refuses this draft. The row is rewritten rather than added,
-    // so the Worker still reads one answer per category — and an empty gate
-    // reason is the only one that is permission.
-    expect((await authorize({ gate_reason: "copro_template_mismatch" })).status).toBe(200);
-
-    const exported = await call("GET", "/api/prospects/export");
-    expect(exported.json.authorizations).toEqual([
-      expect.objectContaining({
-        draft_id: "draft-1",
-        category: "copro_filter",
-        gate_reason: "copro_template_mismatch",
-        expires_at: now + HOUR,
-      }),
-      expect.objectContaining({
-        draft_id: "draft-1",
-        category: "copro_m2",
-        gate_reason: "",
-        expires_at: now + 2 * HOUR,
-      }),
-    ]);
-
-    // An expired row is history, not permission, so it is not part of the export.
-    await env.DB.prepare(
-      `UPDATE prospect_authorizations SET expires_at = ? WHERE category = 'copro_m2'`,
-    )
-      .bind(now - 1000)
-      .run();
-    expect(
-      (await call("GET", "/api/prospects/export")).json.authorizations.map(
-        (a: any) => a.category,
-      ),
-    ).toEqual(["copro_filter"]);
   });
 });
 
@@ -1081,7 +941,7 @@ describe("GET /api/prospects/export", () => {
     ]);
 
     const since = await call("GET", `/api/prospects/export?since=${now + HOUR}`);
-    expect(since.json).toEqual({ threads: [], messages: [], drafts: [], authorizations: [] });
+    expect(since.json).toEqual({ threads: [], messages: [], drafts: [] });
   });
 
   it("rejects a since that is not an epoch-millisecond integer", async () => {
@@ -1089,5 +949,24 @@ describe("GET /api/prospects/export", () => {
       status: 400,
       json: { error: "invalid_field", detail: "since: must be an epoch-millisecond integer" },
     });
+  });
+});
+
+/**
+ * The autopilot is gone (S2). Removing it is the point, so the tests that stay
+ * are the ones that say the door is shut: no route to leave a gate result, and
+ * nothing in the export that looks like permission.
+ */
+describe("the autopilot the Worker no longer has", () => {
+  it("answers 404 for the authorization route, even with a valid token", async () => {
+    expect(
+      await call("POST", "/api/prospects/authorizations", { draft_id: "d", category: "c" }),
+    ).toEqual({ status: 404, json: { error: "not_found" } });
+  });
+
+  it("exports no authorizations", async () => {
+    expect((await call("GET", "/api/prospects/export")).json).not.toHaveProperty(
+      "authorizations",
+    );
   });
 });

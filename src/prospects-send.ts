@@ -5,30 +5,16 @@ import type { Env } from "./index";
 /**
  * Sending a reply into an enrolled prospect conversation (S5, S6).
  *
- * The page approves and the Worker sends, in the same request; the cron will do
- * the same for a draft the CLI authorized (T8). Either way the message leaves
- * through the account's `AccountDO`, which already owns the claim, the backoff
- * and `classify`, so there is one send path with one retry policy.
+ * The page approves and the Worker sends, in the same request. The message
+ * leaves through the account's `AccountDO`, which already owns the claim, the
+ * backoff and `classify`, so there is one send path with one retry policy.
  *
  * Five checks run inside the Worker immediately before *every* attempt — the
  * first and each retry — because time passes between them and each one can make
  * a draft wrong: the thread can close, the window can shut, the lead can write
- * again, the authorization can expire, or the same draft can have gone out. Each
+ * again, the approval can be missing, or the same draft can have gone out. Each
  * refusal has its own stable code so the page can say which one it was.
  */
-
-/**
- * The autopilot kill switch (S6).
- *
- * Only the exact literal `on` means yes. Unset, `off` and anything else — a
- * padded `" on"`, a `true`, a UI toggle that wrote `On` — all mean no, because
- * this is the one decision that lets a message reach a person with nobody in the
- * loop. Both the cron and the account's Durable Object read it through here, so
- * there is one answer to what counts as autonomy.
- */
-export function prospectAutopilotOn(env: { PROSPECT_AUTOPILOT?: string }): boolean {
-  return env.PROSPECT_AUTOPILOT === "on";
-}
 
 /** The outbox's campaign id for prospect sends; the row is not a real campaign. */
 export const PROSPECT_CAMPAIGN_ID = "prospect";
@@ -79,12 +65,6 @@ export type ProspectCheck =
       text: string;
       /** The lead's message this reply answers. */
       inboundMid: string;
-      /**
-       * The permission is an autopilot authorization, not a person's approval.
-       * The send path uses this to require the switch on every attempt, and the
-       * Durable Object reads it again for each retry the alarm makes.
-       */
-      autopilot: boolean;
     }
   | { ok: false; code: ProspectBlockCode };
 
@@ -144,29 +124,18 @@ export async function checkProspectSend(
     return { ok: false, code: "window_closed" };
   }
 
-  // 4. Somebody allowed this exact draft, and only in a state that may still
-  //    send: the manual path needs `approved` with the text the operator left,
-  //    the autopilot path needs a draft still `waiting` plus a current
-  //    authorization row.
-  //
-  //    A live authorization is not permission to send a draft whose outcome is
-  //    already settled. `send_state_unknown` above all: its claim was released
-  //    precisely so nothing resends it, and an authorizing row that outlives the
-  //    attempt would otherwise bring it back for a second DM. `sent`,
-  //    `invalidated`, `skipped` and `expired` are decisions too, and no gate
-  //    result undoes one.
+  // 4. A person approved this exact draft, with the text the operator left. An
+  //    approved status whose text is empty is not an approval: there would be
+  //    nothing to send, and reading it as one is how a settled draft —
+  //    `send_state_unknown` above all — would come back for a second DM.
   const approved = draft.status === "approved" && (draft.decidedText ?? "").trim() !== "";
-  const authorized =
-    draft.status === "waiting" &&
-    (await db.currentProspectAuthorization(d1, draft.draftId, now)) !== null;
-  if (!approved && !authorized) return { ok: false, code: "no_approval" };
+  if (!approved) return { ok: false, code: "no_approval" };
 
   return {
     ok: true,
     recipientId: thread.igsid,
-    text: approved ? (draft.decidedText ?? "").trim() : draft.text,
+    text: (draft.decidedText ?? "").trim(),
     inboundMid: latest.mid,
-    autopilot: !approved,
   };
 }
 
@@ -230,11 +199,11 @@ export async function sendProspectDraft(
 
   const draft = await db.getProspectDraft(env.DB, t.draftId);
   if (!draft || draft.leadId !== t.leadId) return { status: "blocked", code: "not_registered" };
-  // Only a draft that is still undecided (the autopilot path) or approved may
-  // take a claim at all. The DO runs the five checks before the network call
-  // either way; this one keeps a settled draft — above all an unknown one — from
-  // even briefly holding a claim as if a send were under way.
-  if (draft.status !== "approved" && draft.status !== "waiting") {
+  // Only an approved draft may take a claim at all. The DO runs the five checks
+  // before the network call either way; this one keeps a settled draft — above
+  // all an unknown one — from even briefly holding a claim as if a send were
+  // under way.
+  if (draft.status !== "approved") {
     return { status: "blocked", code: "no_approval" };
   }
 

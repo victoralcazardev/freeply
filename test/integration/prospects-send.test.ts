@@ -343,21 +343,6 @@ const sends = async () =>
 const account = () => env.ACCOUNT.get(env.ACCOUNT.idFromName(IG_USER_ID));
 
 /**
- * The autopilot switch as the Durable Object sees it.
- *
- * An authorized (not approved) draft is an autopilot send, and the object
- * re-reads the switch on every attempt, including the first one. Turning it on
- * is what makes that path reach Meta at all; every other test here sends an
- * approved draft, which the switch does not govern.
- */
-async function setDoSwitch(value?: string): Promise<void> {
-  await runInDurableObject(account(), (instance: { env: Record<string, unknown> }) => {
-    if (value === undefined) delete instance.env.PROSPECT_AUTOPILOT;
-    else instance.env.PROSPECT_AUTOPILOT = value;
-  });
-}
-
-/**
  * Runs the alarm the way the outbox does: whatever is queued becomes due now,
  * and the Durable Object drains it. A retry that is only reachable through
  * `deliver()` is not the retry production runs.
@@ -397,7 +382,6 @@ beforeEach(async () => {
   // The Durable Object outlives a single test in this pool, so the claims it
   // took have to go with the data they referred to.
   await account().clear();
-  await setDoSwitch();
   await db.upsertAccount(env.DB, env.ENCRYPTION_KEY, {
     igUserId: IG_USER_ID,
     username: "victoralcazar",
@@ -547,98 +531,17 @@ describe("the five checks, each with its code", () => {
     expect((await draftRow("draft-1")).status).toBe("sent");
   });
 
-  it("blocks with no_approval when a waiting draft is neither approved nor authorized", async () => {
+  it("blocks with no_approval a draft nobody approved", async () => {
     const now = Date.now();
     await lead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
     await pushDraft({});
     stubMeta(() => ok());
 
-    // The cron's path, before any approval: handing the draft straight to the
-    // outbox must not send anything.
+    // Before any approval: handing the draft straight to the outbox must not
+    // send anything. The approval is the only permission this path has.
     expect(await account().deliver(job("draft-1"))).toBe("blocked:no_approval");
     expect(calls).toEqual([]);
     expect((await draftRow("draft-1")).status).toBe("waiting");
-  });
-});
-
-describe("the autopilot authorization", () => {
-  async function authorize(draftId: string, over: { gateReason?: string; expiresAt?: number }) {
-    await env.DB.prepare(
-      `INSERT INTO prospect_authorizations (draft_id, category, gate_reason, expires_at, created_at)
-       VALUES (?, 'copro_m2', ?, ?, ?)`,
-    )
-      .bind(draftId, over.gateReason ?? "", over.expiresAt ?? Date.now() + HOUR, Date.now())
-      .run();
-  }
-
-  it("sends a waiting draft that carries a current authorization", async () => {
-    const now = Date.now();
-    await lead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
-    await pushDraft({ text: "Te cuento cómo lo hacemos." });
-    await authorize("draft-1", {});
-    // The autopilot path is the only one the switch governs.
-    await setDoSwitch("on");
-    stubMeta(() => ok("mid_api_auto"));
-
-    expect(await account().deliver(job("draft-1"))).toBe("sent");
-
-    expect(calls[0].body.message).toEqual({ text: "Te cuento cómo lo hacemos." });
-    const out = (await outbound("lead-1")).filter((m) => m.origin === "api");
-    expect(out).toHaveLength(1);
-    expect(out[0].idem).toBe("draft-1");
-    expect((await draftRow("draft-1")).status).toBe("sent");
-  });
-
-  it("sends on a grant written through the API, and never on one the same pass refused", async () => {
-    const now = Date.now();
-    await lead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
-    await pushDraft({ draftId: "draft-1" });
-    await pushDraft({ draftId: "draft-2", text: "Otra respuesta." });
-    const authorize = (draftId: string, over: Record<string, unknown> = {}) =>
-      call("POST", "/api/prospects/authorizations", {
-        draft_id: draftId,
-        category: "copro_filter",
-        gate_reason: "",
-        expires_at: now + HOUR,
-        ...over,
-      });
-
-    // The CLI's authorize phase, twice: the second pass renews the same grant
-    // instead of adding a row, and the send still finds it current.
-    expect((await authorize("draft-1")).status).toBe(201);
-    expect((await authorize("draft-1", { expires_at: now + 2 * HOUR })).status).toBe(200);
-    // And the same phase refusing this one: a current row that is not permission.
-    expect(
-      (await authorize("draft-2", { gate_reason: "copro_template_mismatch" })).status,
-    ).toBe(201);
-
-    await setDoSwitch("on");
-    stubMeta(() => ok("mid_api_auto"));
-
-    // The refused draft is checked first: sending the other one bumps the
-    // thread's version and would report `version_changed` instead of the answer
-    // to "was this authorized?".
-    expect(await account().deliver(job("draft-2"))).toBe("blocked:no_approval");
-    expect(calls).toEqual([]);
-
-    expect(await account().deliver(job("draft-1"))).toBe("sent");
-    expect(calls).toHaveLength(1);
-    expect(calls[0].body.message).toEqual({ text: "Gracias por responder." });
-    expect((await draftRow("draft-2")).status).toBe("waiting");
-  });
-
-  it("blocks an expired authorization and one the gate refused", async () => {
-    const now = Date.now();
-    await lead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
-    await pushDraft({ draftId: "draft-expired" });
-    await pushDraft({ draftId: "draft-gated" });
-    await authorize("draft-expired", { expiresAt: now - 1000 });
-    await authorize("draft-gated", { gateReason: "copro_template_mismatch" });
-    stubMeta(() => ok());
-
-    expect(await account().deliver(job("draft-expired"))).toBe("blocked:no_approval");
-    expect(await account().deliver(job("draft-gated"))).toBe("blocked:no_approval");
-    expect(calls).toEqual([]);
   });
 });
 
@@ -817,32 +720,6 @@ describe("the echo of an API send", () => {
 });
 
 describe("a settled outcome is never sent again", () => {
-  it("does not let an authorization revive a draft whose send outcome is unknown", async () => {
-    const now = Date.now();
-    await lead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
-    await pushDraft({});
-    // The CLI authorized this draft before the first attempt timed out; the row
-    // stays current, and it is still not permission to send a second time.
-    await env.DB.prepare(
-      `INSERT INTO prospect_authorizations (draft_id, category, gate_reason, expires_at, created_at)
-       VALUES ('draft-1', 'copro_m2', '', ?, ?)`,
-    )
-      .bind(now + HOUR, now)
-      .run();
-
-    stubMeta(timeout);
-    expect(said((await approve("draft-1", "Gracias por responder.")).location)).toContain(
-      "send_state_unknown",
-    );
-    expect((await draftRow("draft-1")).status).toBe("send_state_unknown");
-
-    stubMeta(() => ok());
-    expect(await account().deliver(job("draft-1"))).toBe("blocked:no_approval");
-    expect(calls).toEqual([]);
-    expect((await draftRow("draft-1")).status).toBe("send_state_unknown");
-    expect(await account().pendingCommentIds()).not.toContain("draft-1");
-  });
-
   it("settles the outbox row when a retry is blocked, so nothing stays due", async () => {
     const now = Date.now();
     await lead({ echoAt: now - 3 * HOUR, reply: "Cuéntame más", replyAt: now - HOUR });
