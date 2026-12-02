@@ -367,7 +367,7 @@ minting. Invalid input is a 400 `invalid_field` naming the field.
 ### Prospect API
 
 The same token and the same guard, over the coproducción flow: D1 is the only store, and
-a stateless client asks for work, leaves drafts and authorizations, and reads an export.
+a stateless client asks for work, leaves drafts, and reads an export.
 Nothing here searches conversations — every read is keyed by the `lead_id` the operator
 registered, so a thread nobody registered has no address through which it could be
 reached. `igsid` (the id Meta gives the recipient) never appears in a response: it is how
@@ -383,7 +383,6 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 | `POST /api/prospects/threads/close` | Close any open thread by hand (`lead_id`, `reason` = `no_interesa`/`fuera_de_nicho`/`no_reply`/`otro`). Sets `state: closed` and `close_reason` and invalidates its `waiting`/`approved` drafts. Answers 200 `{closed: true, thread}`; the same reason again is 200 `{closed: false}`, a different one is 409 `thread_closed`, and an unknown lead is 404 |
 | `POST /api/prospects/drafts` | Leave a draft for the mobile page (`draft_id`, `lead_id`, `kind` = `m1`/`reply`, `text`, `base_version`; optional `stage`, `variant_id`). Idempotent by `draft_id`: the same payload answers 200 `created: false`, a changed one is 409 `draft_conflict` |
 | `GET /api/prospects/work?limit=` | Enrolled threads whose latest message is the lead's, oldest wait first (limit 1–100, default 50), each with `expiring` from 20 h and `expired` past 24 h |
-| `POST /api/prospects/authorizations` | Record the autopilot gate result for one draft (`draft_id`, `category`, `expires_at`, optional `gate_reason`). An **upsert on `(draft_id, category)`**: a repeated pass rewrites the row instead of adding one, answers 200 `created: false`, and keeps the original `created_at` so the send delay does not restart |
 | `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at` and `close_reason`), message metadata, drafts and `account_health` (`since` is epoch ms; 0 means all) |
 
 **`account_health` is the sending account's health, once per export.**
@@ -414,12 +413,10 @@ because a profile read is a way to personalise a message, never a way to address
 `profile_read_at` is when the profile was read; omit it and the moment the evidence
 reached D1 is used. Both are in the export.
 
-**Authorizations are permission only when current and approved.** The Worker reads the
-newest still-valid row for a draft, requires `gate_reason` to be empty, and never sends
-without one — the kill switch, the approved status, the conversation version and the
-24-hour window are all still checked immediately before every attempt, so a row written
-here can never make a send that those checks refuse. An expired authorization is not in
-the export; a refused one is, with its reason, so the CLI can see its own last answer.
+**An approval is the only permission.** A reply leaves only when a person approved that
+exact draft, with the text he left in the box; every attempt — the first one and each
+retry — re-runs the checks against D1, so an approved draft the conversation has moved
+past is refused rather than sent. Nothing sends a draft on its own.
 
 **The follow-up of an M1 nobody answered is two manual steps and a close.** An enrolled
 thread with no inbound message is in the page's `Seguimientos` queue, and the days are
@@ -441,8 +438,8 @@ last message in the thread, so a reply of ours from yesterday keeps it open and 
 nobody has said anything in for fourteen days closes. Closing this way is the same act as
 the page's, minus the person: working `waiting`/`approved` drafts are invalidated in the
 same batch and their queued retries are dropped, so a closed thread has nothing sendable
-behind it. Nothing on this path sends by API or autopilot: a second unprompted DM is what
-gets an account restricted. An inbound from the lead at any moment takes the thread out
+behind it. Nothing on this path sends by API: a second unprompted DM is what gets an
+account restricted. An inbound from the lead at any moment takes the thread out
 of the queue, and a mark that arrives after that is refused rather than overwriting it.
 
 `/prospects` is the companion page: the five queues over the same threads, behind the
@@ -485,8 +482,8 @@ on a closed thread retires its draft instead of putting it back in `waiting`.
 
 **How proven it is.** The echo enrollment was observed against live Meta (a DM sent from
 the phone came back with the recipient's IGSID). The rest of this flow — the API, the page,
-the follow-up queue, the send path and the autopilot cron — is implemented and covered by
-the test suite but has not yet carried a real conversation end to end.
+the follow-up queue and the approval-and-send path — is implemented and covered by the
+test suite but has not yet carried a real conversation end to end.
 
 ## Things Meta doesn't tell you
 
