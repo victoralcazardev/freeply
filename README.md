@@ -391,8 +391,7 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 when Meta lists no `comments` subscription, or `null` when the check itself could not be
 made — and `checked_at` is when. `needs_reconnect` is true when the token lapsed or Meta
 no longer delivers for the account, and `reason` says which. The sending account is the
-one of the newest prospect thread, so a single-account instance always reports the one it
-has.
+account of the newest prospect thread, so a single-instance always reports the one it has.
 
 **Message text is not in the export.** The board and the session summary need activity,
 not what anyone said, so messages carry `mid`, direction, origin and timestamps only.
