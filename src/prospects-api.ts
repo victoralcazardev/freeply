@@ -274,6 +274,8 @@ function presentDraft(d: db.ProspectDraft) {
     text: d.text,
     base_version: d.baseVersion,
     variant_id: d.variantId,
+    close_category: d.closeCategory,
+    close_phrase: d.closePhrase,
     status: d.status,
     decided_at: d.decidedAt,
     decided_text: d.decidedText,
@@ -447,7 +449,9 @@ function sameDraft(stored: db.ProspectDraft, pushed: db.ProspectDraft): boolean 
     stored.stage === pushed.stage &&
     stored.text === pushed.text &&
     stored.baseVersion === pushed.baseVersion &&
-    stored.variantId === pushed.variantId
+    stored.variantId === pushed.variantId &&
+    stored.closeCategory === pushed.closeCategory &&
+    stored.closePhrase === pushed.closePhrase
   );
 }
 
@@ -469,6 +473,10 @@ async function createDraft(request: Request, env: Env): Promise<Response> {
   if (stage instanceof Response) return stage;
   const variant = variantId(body.variant_id);
   if (variant instanceof Response) return variant;
+  const category = closeCategory(body.category);
+  if (category instanceof Response) return category;
+  const phrase = closePhrase(body.phrase);
+  if (phrase instanceof Response) return phrase;
 
   const thread = await db.getProspectThread(env.DB, leadId);
   if (!thread) return fail(404, "not_found");
@@ -486,6 +494,8 @@ async function createDraft(request: Request, env: Env): Promise<Response> {
     text,
     baseVersion,
     variantId: variant,
+    closeCategory: category,
+    closePhrase: phrase,
     status: "waiting",
     decidedAt: null,
     decidedText: null,

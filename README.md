@@ -381,9 +381,9 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 | `POST /api/prospects/threads` | Create or refresh a thread from the Sheet row (`lead_id`, `handle` required; optional `name`, `nicho`, `ig_user_id`, `m1_text`, `profile_summary`, `profile_read_at`). Answers `{thread, created}` — 201 and `created: true` for a new row, 200 and `false` for a refresh |
 | `POST /api/prospects/expected-m1` | Register the final text of the M1 (`lead_id`, `text`): stores its normalized sha256 and makes the thread wait for that exact echo. 409 `already_enrolled` once the echo arrived |
 | `POST /api/prospects/threads/close` | Close any open thread by hand (`lead_id`, `reason` = `no_interesa`/`fuera_de_nicho`/`no_reply`/`otro`; optional `category` one of `no_le_interesa_ahora`/`dinero`/`tiempo`/`desconfianza`/`fuera_de_nicho`/`ya_tiene_agencia`/`sin_respuesta`/`otro` and `phrase`, a short quote in the lead's words of at most 200 bytes). Sets `state: closed`, `close_reason`, `close_category` and `close_phrase` and invalidates its `waiting`/`approved` drafts. A `category` outside the list is a 400, never defaulted; both detail fields are null when absent. Answers 200 `{closed: true, thread}`; the same reason again is 200 `{closed: false}`, a different one is 409 `thread_closed`, and an unknown lead is 404 |
-| `POST /api/prospects/drafts` | Leave a draft for the mobile page (`draft_id`, `lead_id`, `kind` = `m1`/`reply`, `text`, `base_version`; optional `stage`, `variant_id`). Idempotent by `draft_id`: the same payload answers 200 `created: false`, a changed one is 409 `draft_conflict` |
+| `POST /api/prospects/drafts` | Leave a draft for the mobile page (`draft_id`, `lead_id`, `kind` = `m1`/`reply`, `text`, `base_version`; optional `stage`, `variant_id`, and for rejection replies `category` one of the close categories above plus `phrase`, at most 200 bytes). Idempotent by `draft_id`: the same payload answers 200 `created: false`, a changed one (including `category`/`phrase`) is 409 `draft_conflict`; an unknown or non-string `category` is a 400, never defaulted |
 | `GET /api/prospects/work?limit=` | Enrolled threads whose latest message is the lead's, oldest wait first (limit 1–100, default 50), each with `expiring` from 20 h and `expired` past 24 h |
-| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at`, `close_reason`, `close_category` and `close_phrase`), message metadata, drafts and `account_health` (`since` is epoch ms; 0 means all) |
+| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at`, `close_reason`, `close_category` and `close_phrase`), message metadata, drafts (including any `close_category`/`close_phrase`) and `account_health` (`since` is epoch ms; 0 means all) |
 
 **`account_health` is the sending account's health, once per export.**
 `{"needs_reconnect", "reason", "token_expires_at", "webhook_subscribed", "checked_at"}`.
@@ -402,6 +402,15 @@ reconcile; threads carry no message text at all.
 rate can be counted against its own denominator. It is upper-cased and must be 1–8
 letters A–Z; blank or absent means no variant, which is every reply. A different
 `variant_id` on an already stored `draft_id` is a `draft_conflict`.
+
+**A rejection draft documents why without closing the thread.** A reply draft with
+`stage` `No interesa`, `Cierre fuera de nicho` or `Tras el no` may carry the same
+`category`/`phrase` as the close route. When it is approved and sent from the page
+(or marked as sent from the manual queue), the Worker copies that detail onto the
+thread's `close_category`/`close_phrase` without changing whether or when the thread
+closes. The first detail stands: a later close through the close route or the
+day-14 job that carries no category keeps the draft's. Old drafts without either
+field keep working, with both exported as `null`.
 
 **`profile_summary`** is the profile evidence a reply quotes, from the read the client did
 before drafting: a JSON object (bio, followers, recent posts…) of at most 8 192 bytes,

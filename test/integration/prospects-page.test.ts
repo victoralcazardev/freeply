@@ -251,6 +251,8 @@ async function threadRow(leadId: string) {
     .first<{
       state: string;
       close_reason: string | null;
+      close_category: string | null;
+      close_phrase: string | null;
       m1_sha: string | null;
       m1_registered_at: number | null;
       version: number;
@@ -280,6 +282,8 @@ async function pushDraft(o: {
   leadId: string;
   text: string;
   stage?: string;
+  category?: string;
+  phrase?: string;
 }): Promise<void> {
   const version = (await threadRow(o.leadId)).version;
   const created = await call("POST", "/api/prospects/drafts", {
@@ -289,6 +293,8 @@ async function pushDraft(o: {
     stage: o.stage ?? "Filtro",
     text: o.text,
     base_version: version,
+    ...(o.category === undefined ? {} : { category: o.category }),
+    ...(o.phrase === undefined ? {} : { phrase: o.phrase }),
   });
   expect(created.status).toBe(201);
 }
@@ -979,6 +985,230 @@ describe("POST /prospects/drafts", () => {
     // A prospect send is logged in its conversation, never in `sends`.
     const sends = await env.DB.prepare(`SELECT COUNT(*) AS n FROM sends`).first<{ n: number }>();
     expect(sends?.n).toBe(0);
+  });
+
+  it("records the rejection detail on approval and send without closing the thread", async () => {
+    const now = Date.now();
+    const stages = [
+      ["No interesa", "no_le_interesa_ahora", "ya tengo agencia"],
+      ["Cierre fuera de nicho", "fuera_de_nicho", "no es mi público"],
+      ["Tras el no", "otro", "me lo pienso"],
+    ] as const;
+
+    for (const [i, [stage, category, phrase]] of stages.entries()) {
+      const leadId = `lead-reject-${i}`;
+      const enrolled = await enrolledLead({
+        leadId,
+        peerId: `peer-reject-${i}`,
+        m1: "Hola, soy Víctor.",
+        at: now - 3 * HOUR,
+      });
+      await leadsReplies({ thread: enrolled, text: "No me interesa", at: now - HOUR });
+      await pushDraft({
+        draftId: `draft-reject-${i}`,
+        leadId,
+        text: "Entendido, gracias por decírmelo.",
+        stage,
+        category,
+        phrase,
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(JSON.stringify({ message_id: `mid_reject_${i}` }), { status: 200 })),
+      );
+
+      const response = await postPage("/prospects/drafts", {
+        draft_id: `draft-reject-${i}`,
+        action: "approve",
+        text: "Entendido, gracias por decírmelo.",
+      });
+      expect(response.status).toBe(303);
+      expect(decodeURIComponent(response.location ?? "")).toContain("enviado");
+
+      const thread = await threadRow(leadId);
+      expect(thread.state).toBe("enrolled");
+      expect(thread.close_reason).toBeNull();
+      expect(thread.close_category).toBe(category);
+      expect(thread.close_phrase).toBe(phrase);
+    }
+  });
+
+  it("leaves the thread detail alone on a non-rejection stage or an old draft", async () => {
+    const now = Date.now();
+    const enrolled = await enrolledLead({
+      leadId: "lead-1",
+      peerId: "peer-1",
+      m1: "Hola, soy Víctor.",
+      at: now - 3 * HOUR,
+    });
+    await leadsReplies({ thread: enrolled, text: "Cuéntame más", at: now - HOUR });
+    await pushDraft({
+      draftId: "draft-filter",
+      leadId: "lead-1",
+      text: "Gracias por responder.",
+      stage: "Filtro",
+      category: "dinero",
+      phrase: "sin presupuesto",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ message_id: "mid_filter" }), { status: 200 })),
+    );
+    expect(
+      (
+        await postPage("/prospects/drafts", {
+          draft_id: "draft-filter",
+          action: "approve",
+          text: "Gracias por responder.",
+        })
+      ).status,
+    ).toBe(303);
+    expect(await threadRow("lead-1")).toMatchObject({
+      state: "enrolled",
+      close_category: null,
+      close_phrase: null,
+    });
+
+    // An old rejection draft without category/phrase still sends and records nothing.
+    await deliver(
+      inbound({
+        peerId: "peer-1",
+        text: "¿Sigues ahí?",
+        mid: "mid_in_old_draft",
+        at: now - 30 * MINUTE,
+      }),
+    );
+    await pushDraft({
+      draftId: "draft-old-reject",
+      leadId: "lead-1",
+      text: "Entendido, gracias.",
+      stage: "No interesa",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ message_id: "mid_old_reject" }), { status: 200 })),
+    );
+    expect(
+      (
+        await postPage("/prospects/drafts", {
+          draft_id: "draft-old-reject",
+          action: "approve",
+          text: "Entendido, gracias.",
+        })
+      ).status,
+    ).toBe(303);
+    expect(await threadRow("lead-1")).toMatchObject({
+      state: "enrolled",
+      close_category: null,
+      close_phrase: null,
+    });
+  });
+
+  it("records rejection detail when a manual draft is marked as sent", async () => {
+    const now = Date.now();
+    const enrolled = await enrolledLead({
+      leadId: "lead-1",
+      peerId: "peer-1",
+      m1: "Hola, soy Víctor.",
+      at: now - 40 * HOUR,
+    });
+    await leadsReplies({ thread: enrolled, text: "No me interesa", at: now - 25 * HOUR });
+    await pushDraft({
+      draftId: "draft-manual-reject",
+      leadId: "lead-1",
+      text: "Entendido, gracias.",
+      stage: "Tras el no",
+      category: "tiempo",
+      phrase: "ahora no es el momento",
+    });
+
+    const response = await postPage("/prospects/drafts", {
+      draft_id: "draft-manual-reject",
+      action: "sent",
+    });
+    expect(response.status).toBe(303);
+    expect(await threadRow("lead-1")).toMatchObject({
+      state: "enrolled",
+      close_reason: null,
+      close_category: "tiempo",
+      close_phrase: "ahora no es el momento",
+    });
+  });
+
+  it("does not record rejection detail when the approval was blocked and nothing was sent", async () => {
+    const now = Date.now();
+    const enrolled = await enrolledLead({
+      leadId: "lead-1",
+      peerId: "peer-1",
+      m1: "Hola, soy Víctor.",
+      at: now - 40 * HOUR,
+    });
+    await leadsReplies({ thread: enrolled, text: "No me interesa", at: now - 25 * HOUR });
+    await pushDraft({
+      draftId: "draft-blocked",
+      leadId: "lead-1",
+      text: "Entendido, gracias.",
+      stage: "No interesa",
+      category: "dinero",
+      phrase: "sin presupuesto",
+    });
+
+    const response = await postPage("/prospects/drafts", {
+      draft_id: "draft-blocked",
+      action: "approve",
+      text: "Entendido, gracias.",
+    });
+    expect(response.status).toBe(303);
+    expect(decodeURIComponent(response.location ?? "")).toContain("window_closed");
+    expect(await threadRow("lead-1")).toMatchObject({
+      state: "enrolled",
+      close_category: null,
+      close_phrase: null,
+    });
+  });
+
+  it("keeps the draft's rejection detail when the thread later closes without one", async () => {
+    const now = Date.now();
+    const enrolled = await enrolledLead({
+      leadId: "lead-1",
+      peerId: "peer-1",
+      m1: "Hola, soy Víctor.",
+      at: now - 3 * HOUR,
+    });
+    await leadsReplies({ thread: enrolled, text: "No me interesa", at: now - HOUR });
+    await pushDraft({
+      draftId: "draft-reject",
+      leadId: "lead-1",
+      text: "Entendido, gracias.",
+      stage: "No interesa",
+      category: "dinero",
+      phrase: "sin presupuesto",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ message_id: "mid_reject" }), { status: 200 })),
+    );
+    expect(
+      (
+        await postPage("/prospects/drafts", {
+          draft_id: "draft-reject",
+          action: "approve",
+          text: "Entendido, gracias.",
+        })
+      ).status,
+    ).toBe(303);
+
+    const closed = await call("POST", "/api/prospects/threads/close", {
+      lead_id: "lead-1",
+      reason: "no_interesa",
+    });
+    expect(closed.status).toBe(200);
+    expect(closed.json.thread).toMatchObject({
+      state: "closed",
+      close_reason: "no_interesa",
+      close_category: "dinero",
+      close_phrase: "sin presupuesto",
+    });
   });
 
   it("skips a draft without approving it", async () => {

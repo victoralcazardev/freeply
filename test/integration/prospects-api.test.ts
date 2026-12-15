@@ -863,6 +863,130 @@ describe("POST /api/prospects/drafts", () => {
     });
   });
 
+  it("adds nullable close detail columns to drafts, so old rows keep working", async () => {
+    const { results } = await env.DB.prepare(`PRAGMA table_info(prospect_drafts)`).all<{
+      name: string;
+      notnull: number;
+    }>();
+    const columns = Object.fromEntries(results.map((c) => [c.name, c.notnull]));
+    expect(columns.close_category).toBe(0);
+    expect(columns.close_phrase).toBe(0);
+
+    // A draft pushed without the new fields is the shape old callers send.
+    const old = await call("POST", "/api/prospects/drafts", {
+      ...draft,
+      draft_id: "draft-old",
+      kind: "reply",
+    });
+    expect(old.status).toBe(201);
+    expect(old.json.draft).toMatchObject({ close_category: null, close_phrase: null });
+  });
+
+  it("stores the draft close category and phrase and exports both", async () => {
+    const created = await call("POST", "/api/prospects/drafts", {
+      draft_id: "draft-reject",
+      lead_id: "lead-1",
+      kind: "reply",
+      stage: "No interesa",
+      text: "Entendido, gracias por decírmelo.",
+      base_version: 0,
+      category: "dinero",
+      phrase: "  ahora no puedo pagarlo  ",
+    });
+    expect(created.status).toBe(201);
+    expect(created.json.draft).toMatchObject({
+      close_category: "dinero",
+      close_phrase: "ahora no puedo pagarlo",
+    });
+
+    const exported = await call("GET", "/api/prospects/export");
+    expect(exported.json.drafts).toEqual([
+      expect.objectContaining({
+        draft_id: "draft-reject",
+        close_category: "dinero",
+        close_phrase: "ahora no puedo pagarlo",
+      }),
+    ]);
+
+    // Blank and absent both mean no detail; the fields are present as null.
+    const blank = await call("POST", "/api/prospects/drafts", {
+      ...draft,
+      draft_id: "draft-blank",
+      kind: "reply",
+      category: "  ",
+      phrase: "   ",
+    });
+    expect(blank.status).toBe(201);
+    expect(blank.json.draft).toMatchObject({ close_category: null, close_phrase: null });
+  });
+
+  it("validates draft category and phrase like the close route, writing nothing on refusal", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [
+        { category: "aburrido" },
+        "category: must be one of no_le_interesa_ahora, dinero, tiempo, desconfianza, " +
+          "fuera_de_nicho, ya_tiene_agencia, sin_respuesta, otro",
+      ],
+      [{ category: 42 }, "category: must be a string or null"],
+      [{ phrase: "x".repeat(201) }, "phrase: over 200 bytes"],
+      [{ phrase: "é".repeat(101) }, "phrase: over 200 bytes"],
+      [{ phrase: 42 }, "phrase: must be a string or null"],
+    ];
+
+    for (const [i, [extra, detail]] of cases.entries()) {
+      expect(
+        await call("POST", "/api/prospects/drafts", {
+          ...draft,
+          draft_id: `draft-bad-${i}`,
+          kind: "reply",
+          ...extra,
+        }),
+      ).toEqual({ status: 400, json: { error: "invalid_field", detail } });
+    }
+    expect(await draftCount()).toBe(0);
+
+    // Exactly 200 bytes fits.
+    const fits = await call("POST", "/api/prospects/drafts", {
+      ...draft,
+      draft_id: "draft-fits",
+      kind: "reply",
+      category: "desconfianza",
+      phrase: "é".repeat(100),
+    });
+    expect(fits.status).toBe(201);
+    expect(fits.json.draft.close_phrase).toBe("é".repeat(100));
+  });
+
+  it("treats draft close detail as part of the idempotent payload", async () => {
+    const detail = {
+      draft_id: "draft-detail",
+      lead_id: "lead-1",
+      kind: "reply",
+      stage: "No interesa",
+      text: "Entendido, gracias.",
+      base_version: 0,
+      category: "tiempo",
+      phrase: "no tengo tiempo",
+    };
+    const first = await call("POST", "/api/prospects/drafts", detail);
+    expect(first.status).toBe(201);
+    const again = await call("POST", "/api/prospects/drafts", {
+      ...detail,
+      phrase: "  no tengo tiempo  ",
+    });
+    expect(again.status).toBe(200);
+    expect(again.json.created).toBe(false);
+    expect(again.json.draft).toEqual(first.json.draft);
+
+    for (const changed of [{ category: "dinero" }, { phrase: "otra cosa" }]) {
+      expect(await call("POST", "/api/prospects/drafts", { ...detail, ...changed })).toEqual({
+        status: 409,
+        json: { error: "draft_conflict", detail: "draft_id: already stored with different content" },
+      });
+    }
+    expect(await draftCount()).toBe(1);
+  });
+
   it("stores the M1 variant and exports it, which is what the A/B rate is counted on", async () => {
     const first = await call("POST", "/api/prospects/drafts", { ...draft, variant_id: "B" });
     expect(first.status).toBe(201);

@@ -277,6 +277,9 @@ async function pushDraft(o: {
   leadId?: string;
   text?: string;
   baseVersion?: number;
+  stage?: string;
+  category?: string;
+  phrase?: string;
 }): Promise<void> {
   const leadId = o.leadId ?? "lead-1";
   const version = o.baseVersion ?? (await threadRow(leadId)).version;
@@ -284,9 +287,11 @@ async function pushDraft(o: {
     draft_id: o.draftId ?? "draft-1",
     lead_id: leadId,
     kind: "reply",
-    stage: "Filtro",
+    stage: o.stage ?? "Filtro",
     text: o.text ?? "Gracias por responder.",
     base_version: version,
+    ...(o.category === undefined ? {} : { category: o.category }),
+    ...(o.phrase === undefined ? {} : { phrase: o.phrase }),
   });
   expect(created.status).toBe(201);
 }
@@ -300,6 +305,9 @@ async function threadRow(leadId: string) {
       version: number;
       last_inbound_at: number | null;
       last_outbound_at: number | null;
+      close_reason: string | null;
+      close_category: string | null;
+      close_phrase: string | null;
     }>();
   if (!row) throw new Error(`thread ${leadId} not found`);
   return row;
@@ -785,6 +793,41 @@ describe("a settled outcome is never sent again", () => {
 });
 
 describe("the day-14 close", () => {
+  it("keeps the draft's rejection detail when the silent close arrives without one", async () => {
+    const now = Date.now();
+    await lead({ echoAt: now - 3 * HOUR, reply: "No me interesa", replyAt: now - HOUR });
+    await pushDraft({
+      stage: "No interesa",
+      category: "desconfianza",
+      phrase: "no me fío",
+    });
+    stubMeta(() => ok("mid_api_reject"));
+    expect((await approve("draft-1", "Entendido, gracias.")).status).toBe(303);
+    expect(await threadRow("lead-1")).toMatchObject({
+      state: "enrolled",
+      close_category: "desconfianza",
+      close_phrase: "no me fío",
+    });
+
+    // Fifteen days of silence after our reply: the scheduled pass closes it.
+    await env.DB.prepare(
+      `UPDATE prospect_threads SET last_inbound_at = ?, last_outbound_at = ?
+       WHERE lead_id = 'lead-1'`,
+    )
+      .bind(now - 15 * 24 * HOUR, now - 15 * 24 * HOUR)
+      .run();
+
+    stubMeta(() => ok());
+    await runScheduled();
+
+    expect(await threadRow("lead-1")).toMatchObject({
+      state: "closed",
+      close_reason: "no_reply",
+      close_category: "desconfianza",
+      close_phrase: "no me fío",
+    });
+  });
+
   it("drops the queued retry of a thread it retires", async () => {
     const now = Date.now();
     await lead({ echoAt: now - 30 * MINUTE, reply: "Cuéntame más", replyAt: now - 10 * MINUTE });

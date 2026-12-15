@@ -992,6 +992,9 @@ export interface ProspectDraft {
   baseVersion: number;
   /** The M1 variant this draft was written under (L25); replies have none. */
   variantId: string | null;
+  /** Rejection detail for approving a rejection reply draft; null otherwise. */
+  closeCategory: ProspectCloseCategory | null;
+  closePhrase: string | null;
   status: ProspectDraftStatus;
   decidedAt: number | null;
   decidedText: string | null;
@@ -1006,6 +1009,8 @@ interface ProspectDraftRow {
   text: string;
   base_version: number;
   variant_id?: string | null;
+  close_category?: string | null;
+  close_phrase?: string | null;
   status: string;
   decided_at: number | null;
   decided_text: string | null;
@@ -1014,7 +1019,7 @@ interface ProspectDraftRow {
 
 /** One list, used by every read: a dropped column would read as `undefined`, not as an error. */
 const PROSPECT_DRAFT_COLUMNS = `draft_id, lead_id, kind, stage, text, base_version, variant_id, status,
-         decided_at, decided_text, created_at`;
+         decided_at, decided_text, created_at, close_category, close_phrase`;
 
 const toProspectDraft = (r: ProspectDraftRow): ProspectDraft => ({
   draftId: r.draft_id,
@@ -1024,6 +1029,8 @@ const toProspectDraft = (r: ProspectDraftRow): ProspectDraft => ({
   text: r.text,
   baseVersion: r.base_version,
   variantId: r.variant_id ?? null,
+  closeCategory: (r.close_category as ProspectCloseCategory | null) ?? null,
+  closePhrase: r.close_phrase ?? null,
   status: r.status as ProspectDraftStatus,
   decidedAt: r.decided_at,
   decidedText: r.decided_text,
@@ -1206,9 +1213,9 @@ export async function insertProspectDraft(
   const result = await db
     .prepare(
       `INSERT OR IGNORE INTO prospect_drafts
-         (draft_id, lead_id, kind, stage, text, base_version, variant_id, status, decided_at,
-          decided_text, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (draft_id, lead_id, kind, stage, text, base_version, variant_id, close_category,
+          close_phrase, status, decided_at, decided_text, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       d.draftId,
@@ -1218,6 +1225,8 @@ export async function insertProspectDraft(
       d.text,
       d.baseVersion,
       d.variantId,
+      d.closeCategory,
+      d.closePhrase,
       d.status,
       d.decidedAt,
       d.decidedText,
@@ -1303,6 +1312,7 @@ export async function recordProspectSent(
     inboundMid: string | null;
   },
 ): Promise<void> {
+  const draft = await getProspectDraft(db, s.draftId);
   const statements = [
     db
       .prepare(
@@ -1334,6 +1344,10 @@ export async function recordProspectSent(
         )
         .bind(s.sentAt, s.inboundMid, s.leadId),
     );
+  }
+  if (draft) {
+    const detail = draftCloseDetailStatement(db, draft, s.sentAt);
+    if (detail) statements.push(detail);
   }
 
   await db.batch(statements);
@@ -1700,6 +1714,47 @@ export function isProspectCloseCategory(value: string): value is ProspectCloseCa
   return (PROSPECT_CLOSE_CATEGORIES as readonly string[]).includes(value);
 }
 
+/** The reply stages whose draft is a rejection and documents why on send. */
+export const PROSPECT_REJECTION_STAGES = [
+  "No interesa",
+  "Cierre fuera de nicho",
+  "Tras el no",
+] as const;
+
+export function isProspectRejectionStage(stage: string | null): boolean {
+  return stage !== null && (PROSPECT_REJECTION_STAGES as readonly string[]).includes(stage);
+}
+
+/**
+ * Copies a rejection reply draft's category/phrase onto its thread when it is
+ * sent. `COALESCE` leaves the first detail standing, so a later close without
+ * one keeps what the draft recorded, and the thread is never closed here.
+ */
+function draftCloseDetailStatement(
+  db: D1Database,
+  draft: ProspectDraft,
+  now: number,
+  guard?: { sql: string; binds: unknown[] },
+): D1PreparedStatement | null {
+  if (draft.kind !== "reply" || !isProspectRejectionStage(draft.stage)) return null;
+  if (draft.closeCategory === null && draft.closePhrase === null) return null;
+  return db
+    .prepare(
+      `UPDATE prospect_threads
+       SET close_category = COALESCE(close_category, ?),
+           close_phrase = COALESCE(close_phrase, ?),
+           updated_at = ?
+       WHERE lead_id = ?${guard ? ` AND ${guard.sql}` : ""}`,
+    )
+    .bind(
+      draft.closeCategory,
+      draft.closePhrase,
+      now,
+      draft.leadId,
+      ...(guard?.binds ?? []),
+    );
+}
+
 export type ProspectCloseOutcome =
   | { ok: true; closed: boolean; thread: ProspectThreadDetail }
   | { ok: false; error: "not_found" | "thread_closed" };
@@ -1743,8 +1798,9 @@ export async function closeProspectThread(
   const results = await db.batch([
     db
       .prepare(
-        `UPDATE prospect_threads SET state = 'closed', close_reason = ?, close_category = ?,
-                close_phrase = ?, updated_at = ?
+        `UPDATE prospect_threads SET state = 'closed', close_reason = ?,
+                close_category = COALESCE(close_category, ?),
+                close_phrase = COALESCE(close_phrase, ?), updated_at = ?
          WHERE lead_id = ? AND state != 'closed'`,
       )
       .bind(c.reason, category, c.closePhrase ?? null, now, c.leadId),
@@ -1870,6 +1926,13 @@ export async function decideProspectDraftSent(
     { by: "draft", draftId: d.draftId, decidedAt: d.decidedAt },
   );
 
+  const detail = draftCloseDetailStatement(db, draft, d.decidedAt, {
+    sql:
+      "EXISTS (SELECT 1 FROM prospect_drafts " +
+      "WHERE draft_id = ? AND status = 'sent' AND decided_at = ?)",
+    binds: [d.draftId, d.decidedAt],
+  });
+
   const results = await db.batch([
     db
       .prepare(
@@ -1879,6 +1942,7 @@ export async function decideProspectDraftSent(
       .bind(d.decidedAt, d.draftId, ...d.from),
     sent.thread,
     sent.message,
+    ...(detail ? [detail] : []),
   ]);
 
   return (results[0]?.meta.changes ?? 0) > 0;
@@ -2157,7 +2221,7 @@ export async function closeUnansweredProspectThreads(
       db
         .prepare(
           `UPDATE prospect_threads SET state = 'closed', close_reason = 'no_reply',
-                  close_category = 'sin_respuesta', updated_at = ?
+                  close_category = COALESCE(close_category, 'sin_respuesta'), updated_at = ?
            WHERE lead_id = ? AND state = 'enrolled'`,
         )
         .bind(now, row.lead_id),
