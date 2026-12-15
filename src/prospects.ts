@@ -512,7 +512,13 @@ export async function registerExpectedM1(
  */
 export async function closeProspectThread(
   env: Env,
-  c: { leadId: string; reason: db.ProspectCloseReason; now?: number },
+  c: {
+    leadId: string;
+    reason: db.ProspectCloseReason;
+    closeCategory?: db.ProspectCloseCategory | null;
+    closePhrase?: string | null;
+    now?: number;
+  },
 ): Promise<db.ProspectCloseOutcome> {
   const pending = await db.pendingProspectDraftIds(env.DB, c.leadId);
   const result = await db.closeProspectThread(env.DB, c);

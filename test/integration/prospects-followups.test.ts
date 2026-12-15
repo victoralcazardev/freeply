@@ -629,6 +629,31 @@ describe("the scheduled job", () => {
     expect(again.updated_at).toBe(quiet.updated_at);
   });
 
+  it("records the day-14 close with the sin_respuesta category and no phrase", async () => {
+    const now = Date.now();
+    await enrolledLead({ leadId: "lead-quiet", peerId: "peer-q", echoAt: now - 15 * DAY });
+    await enrolledLead({ leadId: "lead-answered", peerId: "peer-a", echoAt: now - 15 * DAY });
+    await deliver(
+      inbound({ peerId: "peer-a", text: "Cuéntame más", mid: "mid_in_a", at: now - 10 * DAY }),
+    );
+    // An open thread carries both fields as null.
+    expect((await exportedThread("lead-quiet")).close_category).toBeNull();
+    expect((await exportedThread("lead-quiet")).close_phrase).toBeNull();
+
+    stubMetaEmpty();
+    await runScheduled();
+
+    const quiet = await exportedThread("lead-quiet");
+    expect(quiet.state).toBe("closed");
+    expect(quiet.close_reason).toBe("no_reply");
+    expect(quiet.close_category).toBe("sin_respuesta");
+    expect(quiet.close_phrase).toBeNull();
+
+    const answered = await exportedThread("lead-answered");
+    expect(answered.close_category).toBeNull();
+    expect(answered.close_phrase).toBeNull();
+  });
+
   it("closes a thread the lead answered and then went silent, 14 days after that message", async () => {
     const now = Date.now();
     // Answered once, then nothing from either side for fifteen days.

@@ -380,10 +380,10 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 |---|---|
 | `POST /api/prospects/threads` | Create or refresh a thread from the Sheet row (`lead_id`, `handle` required; optional `name`, `nicho`, `ig_user_id`, `m1_text`, `profile_summary`, `profile_read_at`). Answers `{thread, created}` — 201 and `created: true` for a new row, 200 and `false` for a refresh |
 | `POST /api/prospects/expected-m1` | Register the final text of the M1 (`lead_id`, `text`): stores its normalized sha256 and makes the thread wait for that exact echo. 409 `already_enrolled` once the echo arrived |
-| `POST /api/prospects/threads/close` | Close any open thread by hand (`lead_id`, `reason` = `no_interesa`/`fuera_de_nicho`/`no_reply`/`otro`). Sets `state: closed` and `close_reason` and invalidates its `waiting`/`approved` drafts. Answers 200 `{closed: true, thread}`; the same reason again is 200 `{closed: false}`, a different one is 409 `thread_closed`, and an unknown lead is 404 |
+| `POST /api/prospects/threads/close` | Close any open thread by hand (`lead_id`, `reason` = `no_interesa`/`fuera_de_nicho`/`no_reply`/`otro`; optional `category` one of `no_le_interesa_ahora`/`dinero`/`tiempo`/`desconfianza`/`fuera_de_nicho`/`ya_tiene_agencia`/`sin_respuesta`/`otro` and `phrase`, a short quote in the lead's words of at most 200 bytes). Sets `state: closed`, `close_reason`, `close_category` and `close_phrase` and invalidates its `waiting`/`approved` drafts. A `category` outside the list is a 400, never defaulted; both detail fields are null when absent. Answers 200 `{closed: true, thread}`; the same reason again is 200 `{closed: false}`, a different one is 409 `thread_closed`, and an unknown lead is 404 |
 | `POST /api/prospects/drafts` | Leave a draft for the mobile page (`draft_id`, `lead_id`, `kind` = `m1`/`reply`, `text`, `base_version`; optional `stage`, `variant_id`). Idempotent by `draft_id`: the same payload answers 200 `created: false`, a changed one is 409 `draft_conflict` |
 | `GET /api/prospects/work?limit=` | Enrolled threads whose latest message is the lead's, oldest wait first (limit 1–100, default 50), each with `expiring` from 20 h and `expired` past 24 h |
-| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at` and `close_reason`), message metadata, drafts and `account_health` (`since` is epoch ms; 0 means all) |
+| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at`, `close_reason`, `close_category` and `close_phrase`), message metadata, drafts and `account_health` (`since` is epoch ms; 0 means all) |
 
 **`account_health` is the sending account's health, once per export.**
 `{"needs_reconnect", "reason", "token_expires_at", "webhook_subscribed", "checked_at"}`.
@@ -431,7 +431,7 @@ mark cannot record a step that could not have happened yet. `touch_done_at` and
 `followup_sent_at` are those marks, and both are in the export.
 
 At fourteen days of silence the scheduled job closes the thread (`state: closed`,
-`close_reason: no_reply`). Two ways to be silent, one reason: no inbound since the M1
+`close_reason: no_reply`, `close_category: sin_respuesta`, `close_phrase: null`). Two ways to be silent, one reason: no inbound since the M1
 echo, and a lead who answered at least once and then left — that one is counted from the
 last message in the thread, so a reply of ours from yesterday keeps it open and a thread
 nobody has said anything in for fourteen days closes. Closing this way is the same act as

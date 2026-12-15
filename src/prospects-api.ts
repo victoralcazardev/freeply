@@ -101,6 +101,37 @@ function closeReason(value: unknown): db.ProspectCloseReason | Response {
   return reason;
 }
 
+/**
+ * The lead's own words for the rejection: one optional short phrase, capped at
+ * the bytes the Sheet's cell can show (the CLI's `MAX_PHRASE_BYTES`). Blank
+ * means absent, like every other optional label.
+ */
+const MAX_PHRASE_BYTES = 200;
+
+/** The fine reason a thread closed for: one of the closed list, never defaulted. */
+function closeCategory(value: unknown): db.ProspectCloseCategory | null | Response {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") return invalid("category", "must be a string or null");
+  const category = value.trim();
+  if (!category) return null;
+  if (!db.isProspectCloseCategory(category)) {
+    return invalid(
+      "category",
+      `must be one of ${db.PROSPECT_CLOSE_CATEGORIES.join(", ")}`,
+    );
+  }
+  return category;
+}
+
+function closePhrase(value: unknown): string | null | Response {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") return invalid("phrase", "must be a string or null");
+  const phrase = value.trim();
+  if (!phrase) return null;
+  if (bytes(phrase) > MAX_PHRASE_BYTES) return invalid("phrase", `over ${MAX_PHRASE_BYTES} bytes`);
+  return phrase;
+}
+
 /** Keys that name an account, at any depth of the profile object. */
 const PROFILE_ID_KEYS = /^(id|igsid|ig_user_id|user_id|userid|pk|scoped_id|platform_id|page_id)$/;
 /** A bare digit run long enough to be one of Meta's ids (they are 15-17 digits). */
@@ -208,6 +239,8 @@ function presentThread(t: db.ProspectThreadDetail) {
     touch_done_at: t.touchDoneAt,
     followup_sent_at: t.followupSentAt,
     close_reason: t.closeReason,
+    close_category: t.closeCategory,
+    close_phrase: t.closePhrase,
     profile_summary: storedProfileSummary(t.profileSummary),
     profile_read_at: t.profileReadAt,
     created_at: t.createdAt,
@@ -368,8 +401,17 @@ async function closeThread(request: Request, env: Env): Promise<Response> {
   if (leadId instanceof Response) return leadId;
   const reason = closeReason(body.reason);
   if (reason instanceof Response) return reason;
+  const category = closeCategory(body.category);
+  if (category instanceof Response) return category;
+  const phrase = closePhrase(body.phrase);
+  if (phrase instanceof Response) return phrase;
 
-  const result = await closeProspectThread(env, { leadId, reason });
+  const result = await closeProspectThread(env, {
+    leadId,
+    reason,
+    closeCategory: category,
+    closePhrase: phrase,
+  });
   if (!result.ok) return fail(result.error === "not_found" ? 404 : 409, result.error);
   if (!result.closed) return json({ closed: false });
   return json({ closed: true, thread: presentThread(result.thread) });

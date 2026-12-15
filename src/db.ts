@@ -906,6 +906,10 @@ export interface ProspectThreadDetail {
   followupSentAt: number | null;
   /** `no_reply` when the scheduled job closed it; null for every other close. */
   closeReason: string | null;
+  /** The closed list's fine category for why it closed; null when nobody said. */
+  closeCategory: string | null;
+  /** The lead's own short phrase; null when they did not say why. */
+  closePhrase: string | null;
   /** JSON text of the profile read (T14). Never an id Meta gave us (L12). */
   profileSummary: string | null;
   /** When that profile was read; the gate's `profile_read` evidence. */
@@ -931,6 +935,8 @@ interface ProspectThreadDetailRow {
   touch_done_at: number | null;
   followup_sent_at: number | null;
   close_reason: string | null;
+  close_category: string | null;
+  close_phrase: string | null;
   profile_summary: string | null;
   profile_read_at: number | null;
   created_at: number;
@@ -939,8 +945,8 @@ interface ProspectThreadDetailRow {
 
 const PROSPECT_THREAD_COLUMNS = `lead_id, ig_user_id, igsid, handle, name, nicho, state, m1_sha,
          m1_registered_at, version, last_inbound_at, last_outbound_at, enrolled_at,
-         touch_done_at, followup_sent_at, close_reason, profile_summary, profile_read_at,
-         created_at, updated_at`;
+         touch_done_at, followup_sent_at, close_reason, close_category, close_phrase,
+         profile_summary, profile_read_at, created_at, updated_at`;
 
 const toProspectThreadDetail = (r: ProspectThreadDetailRow): ProspectThreadDetail => ({
   leadId: r.lead_id,
@@ -959,6 +965,8 @@ const toProspectThreadDetail = (r: ProspectThreadDetailRow): ProspectThreadDetai
   touchDoneAt: r.touch_done_at,
   followupSentAt: r.followup_sent_at,
   closeReason: r.close_reason,
+  closeCategory: r.close_category,
+  closePhrase: r.close_phrase,
   profileSummary: r.profile_summary,
   profileReadAt: r.profile_read_at,
   createdAt: r.created_at,
@@ -1670,6 +1678,28 @@ export function isProspectCloseReason(value: string): value is ProspectCloseReas
   return (PROSPECT_CLOSE_REASONS as readonly string[]).includes(value);
 }
 
+/**
+ * The fine reasons a closed thread may carry — the closed list the Sheet and
+ * agency-os share (T11). It is the agent's judgment, so this side only checks
+ * membership and never fills one in: a close without a category stays null.
+ */
+export const PROSPECT_CLOSE_CATEGORIES = [
+  "no_le_interesa_ahora",
+  "dinero",
+  "tiempo",
+  "desconfianza",
+  "fuera_de_nicho",
+  "ya_tiene_agencia",
+  "sin_respuesta",
+  "otro",
+] as const;
+
+export type ProspectCloseCategory = (typeof PROSPECT_CLOSE_CATEGORIES)[number];
+
+export function isProspectCloseCategory(value: string): value is ProspectCloseCategory {
+  return (PROSPECT_CLOSE_CATEGORIES as readonly string[]).includes(value);
+}
+
 export type ProspectCloseOutcome =
   | { ok: true; closed: boolean; thread: ProspectThreadDetail }
   | { ok: false; error: "not_found" | "thread_closed" };
@@ -1686,7 +1716,13 @@ export type ProspectCloseOutcome =
  */
 export async function closeProspectThread(
   db: D1Database,
-  c: { leadId: string; reason: ProspectCloseReason; now?: number },
+  c: {
+    leadId: string;
+    reason: ProspectCloseReason;
+    closeCategory?: ProspectCloseCategory | null;
+    closePhrase?: string | null;
+    now?: number;
+  },
 ): Promise<ProspectCloseOutcome> {
   const existing = await getProspectThread(db, c.leadId);
   if (!existing) return { ok: false, error: "not_found" };
@@ -1700,13 +1736,18 @@ export async function closeProspectThread(
   }
 
   const now = c.now ?? Date.now();
+  const category = c.closeCategory ?? null;
+  if (category !== null && !isProspectCloseCategory(category)) {
+    throw new Error(`unknown close_category: ${category}`);
+  }
   const results = await db.batch([
     db
       .prepare(
-        `UPDATE prospect_threads SET state = 'closed', close_reason = ?, updated_at = ?
+        `UPDATE prospect_threads SET state = 'closed', close_reason = ?, close_category = ?,
+                close_phrase = ?, updated_at = ?
          WHERE lead_id = ? AND state != 'closed'`,
       )
-      .bind(c.reason, now, c.leadId),
+      .bind(c.reason, category, c.closePhrase ?? null, now, c.leadId),
     db
       .prepare(
         `UPDATE prospect_drafts SET status = 'invalidated'
@@ -1875,6 +1916,7 @@ export async function prospectWork(
       `SELECT t.lead_id, t.ig_user_id, t.igsid, t.handle, t.name, t.nicho, t.state, t.m1_sha,
               t.m1_registered_at, t.version, t.last_inbound_at, t.last_outbound_at,
               t.enrolled_at, t.touch_done_at, t.followup_sent_at, t.close_reason,
+              t.close_category, t.close_phrase,
               t.profile_summary, t.profile_read_at, t.created_at, t.updated_at,
               m.mid AS inbound_mid, m.text AS inbound_text, m.sent_at AS inbound_sent_at,
               m.origin AS inbound_origin, m.drafted_at AS inbound_drafted_at,
@@ -2115,7 +2157,7 @@ export async function closeUnansweredProspectThreads(
       db
         .prepare(
           `UPDATE prospect_threads SET state = 'closed', close_reason = 'no_reply',
-                  updated_at = ?
+                  close_category = 'sin_respuesta', updated_at = ?
            WHERE lead_id = ? AND state = 'enrolled'`,
         )
         .bind(now, row.lead_id),

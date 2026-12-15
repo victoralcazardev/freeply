@@ -497,6 +497,181 @@ describe("POST /api/prospects/threads/close", () => {
     );
   });
 
+  it("adds the close detail columns as nullable, so old rows keep working", async () => {
+    const { results } = await env.DB.prepare(`PRAGMA table_info(prospect_threads)`).all<{
+      name: string;
+      notnull: number;
+    }>();
+    const columns = Object.fromEntries(results.map((c) => [c.name, c.notnull]));
+    expect(columns.close_category).toBe(0);
+    expect(columns.close_phrase).toBe(0);
+  });
+
+  it("stores the close category and phrase, and exports both", async () => {
+    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
+
+    const r = await call("POST", "/api/prospects/threads/close", {
+      lead_id: "lead-1",
+      reason: "no_interesa",
+      category: "dinero",
+      phrase: "  me dijo que ahora no puede pagarlo  ",
+    });
+    expect(r.status).toBe(200);
+    expect(r.json.thread).toMatchObject({
+      lead_id: "lead-1",
+      state: "closed",
+      close_reason: "no_interesa",
+      close_category: "dinero",
+      close_phrase: "me dijo que ahora no puede pagarlo",
+    });
+
+    const exported = await call("GET", "/api/prospects/export");
+    expect(exported.json.threads[0]).toMatchObject({
+      close_reason: "no_interesa",
+      close_category: "dinero",
+      close_phrase: "me dijo que ahora no puede pagarlo",
+    });
+  });
+
+  it("keeps a close without category working, exporting both fields as null", async () => {
+    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
+    // An open thread carries both fields too, absent rather than missing.
+    const open = await call("GET", "/api/prospects/export");
+    expect(open.json.threads[0]).toHaveProperty("close_category", null);
+    expect(open.json.threads[0]).toHaveProperty("close_phrase", null);
+
+    const r = await call("POST", "/api/prospects/threads/close", {
+      lead_id: "lead-1",
+      reason: "otro",
+    });
+    expect(r.status).toBe(200);
+    expect(r.json.thread).toMatchObject({
+      close_reason: "otro",
+      close_category: null,
+      close_phrase: null,
+    });
+
+    const exported = await call("GET", "/api/prospects/export");
+    expect(exported.json.threads[0]).toMatchObject({
+      close_reason: "otro",
+      close_category: null,
+      close_phrase: null,
+    });
+  });
+
+  it("refuses an unknown close category instead of defaulting it", async () => {
+    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
+
+    expect(
+      await call("POST", "/api/prospects/threads/close", {
+        lead_id: "lead-1",
+        reason: "no_interesa",
+        category: "aburrido",
+      }),
+    ).toEqual({
+      status: 400,
+      json: {
+        error: "invalid_field",
+        detail:
+          "category: must be one of no_le_interesa_ahora, dinero, tiempo, desconfianza, " +
+          "fuera_de_nicho, ya_tiene_agencia, sin_respuesta, otro",
+      },
+    });
+    expect(
+      await call("POST", "/api/prospects/threads/close", {
+        lead_id: "lead-1",
+        reason: "no_interesa",
+        category: 42,
+      }),
+    ).toEqual({
+      status: 400,
+      json: { error: "invalid_field", detail: "category: must be a string or null" },
+    });
+
+    // A refused close wrote nothing: the thread is still open and carries no detail.
+    const exported = await call("GET", "/api/prospects/export");
+    expect(exported.json.threads[0]).toMatchObject({
+      state: "m1_pendiente",
+      close_reason: null,
+      close_category: null,
+      close_phrase: null,
+    });
+  });
+
+  it("accepts every category of the closed list", async () => {
+    const categories = [
+      "no_le_interesa_ahora",
+      "dinero",
+      "tiempo",
+      "desconfianza",
+      "fuera_de_nicho",
+      "ya_tiene_agencia",
+      "sin_respuesta",
+      "otro",
+    ];
+    for (const [i, category] of categories.entries()) {
+      const leadId = `lead-cat-${i}`;
+      await call("POST", "/api/prospects/threads", { lead_id: leadId, handle: `cat.${i}` });
+      const r = await call("POST", "/api/prospects/threads/close", {
+        lead_id: leadId,
+        reason: "no_interesa",
+        category,
+      });
+      expect(r.status).toBe(200);
+      expect(r.json.thread.close_category).toBe(category);
+    }
+  });
+
+  it("caps the close phrase at 200 bytes", async () => {
+    await call("POST", "/api/prospects/threads", { lead_id: "lead-1", handle: "ana.leads" });
+
+    expect(
+      await call("POST", "/api/prospects/threads/close", {
+        lead_id: "lead-1",
+        reason: "no_interesa",
+        phrase: "x".repeat(201),
+      }),
+    ).toEqual({
+      status: 400,
+      json: { error: "invalid_field", detail: "phrase: over 200 bytes" },
+    });
+
+    // The cap counts bytes, not characters: 101 accented letters are 202 bytes.
+    expect(
+      await call("POST", "/api/prospects/threads/close", {
+        lead_id: "lead-1",
+        reason: "no_interesa",
+        phrase: "é".repeat(101),
+      }),
+    ).toEqual({
+      status: 400,
+      json: { error: "invalid_field", detail: "phrase: over 200 bytes" },
+    });
+
+    // A refused close wrote nothing; exactly 200 bytes fits, and a blank phrase is absent.
+    const refused = await call("GET", "/api/prospects/export");
+    expect(refused.json.threads[0].state).toBe("m1_pendiente");
+
+    const blank = await call("POST", "/api/prospects/threads/close", {
+      lead_id: "lead-1",
+      reason: "no_interesa",
+      category: "otro",
+      phrase: "   ",
+    });
+    expect(blank.status).toBe(200);
+    expect(blank.json.thread).toMatchObject({ close_category: "otro", close_phrase: null });
+
+    await call("POST", "/api/prospects/threads", { lead_id: "lead-2", handle: "ana.leads2" });
+    const fits = await call("POST", "/api/prospects/threads/close", {
+      lead_id: "lead-2",
+      reason: "no_interesa",
+      category: "dinero",
+      phrase: "é".repeat(100),
+    });
+    expect(fits.status).toBe(200);
+    expect(fits.json.thread.close_phrase).toBe("é".repeat(100));
+  });
+
   it("is idempotent with the same reason and refuses a different one", async () => {
     const at = Date.now() - HOUR;
     await enroll({ leadId: "lead-1", peerId: "peer-1", m1: "Hola, soy Víctor.", at });
