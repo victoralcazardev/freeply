@@ -894,6 +894,9 @@ export interface ProspectThreadDetail {
   state: ProspectState;
   m1Sha: string | null;
   m1RegisteredAt: number | null;
+  /** «Ya le escribí» (S5): when the M1 was marked as written by hand, or null.
+   *  It leaves every M1 queue without closing the thread. */
+  m1SentByHandAt: number | null;
   version: number;
   lastInboundAt: number | null;
   lastOutboundAt: number | null;
@@ -928,6 +931,7 @@ interface ProspectThreadDetailRow {
   state: string;
   m1_sha: string | null;
   m1_registered_at: number | null;
+  m1_sent_by_hand_at: number | null;
   version: number;
   last_inbound_at: number | null;
   last_outbound_at: number | null;
@@ -944,7 +948,7 @@ interface ProspectThreadDetailRow {
 }
 
 const PROSPECT_THREAD_COLUMNS = `lead_id, ig_user_id, igsid, handle, name, nicho, state, m1_sha,
-         m1_registered_at, version, last_inbound_at, last_outbound_at, enrolled_at,
+         m1_registered_at, m1_sent_by_hand_at, version, last_inbound_at, last_outbound_at, enrolled_at,
          touch_done_at, followup_sent_at, close_reason, close_category, close_phrase,
          profile_summary, profile_read_at, created_at, updated_at`;
 
@@ -958,6 +962,7 @@ const toProspectThreadDetail = (r: ProspectThreadDetailRow): ProspectThreadDetai
   state: r.state as ProspectState,
   m1Sha: r.m1_sha,
   m1RegisteredAt: r.m1_registered_at,
+  m1SentByHandAt: r.m1_sent_by_hand_at,
   version: r.version,
   lastInboundAt: r.last_inbound_at,
   lastOutboundAt: r.last_outbound_at,
@@ -1405,6 +1410,12 @@ const M1_DRAFT_ID = `(
  * collapsed "Copiados, esperando confirmación" section. After
  * `M1_UNCONFIRMED_AFTER_MS` it joins "M1 sin confirmar", where the only way
  * forward is copying it again.
+ *
+ * A thread marked «Ya le escribí» (`m1_sent_by_hand_at`, S5) is in none of the
+ * three: the M1 went out from the phone without being copied, so asking for it
+ * again is the bug the mark fixes. It keeps its state, so the echo or an inbound
+ * can still enroll it, and `undo` puts it back in the queue its registration
+ * belongs to.
  */
 export async function prospectM1Queue(
   db: D1Database,
@@ -1413,13 +1424,15 @@ export async function prospectM1Queue(
   pending: ProspectM1Item[];
   copied: ProspectM1Item[];
   unconfirmed: ProspectM1Item[];
+  sentByHand: ProspectThreadDetail[];
 }> {
   const cutoff = now - M1_UNCONFIRMED_AFTER_MS;
-  const [pendingRows, copiedRows, unconfirmedRows] = await Promise.all([
+  const [pendingRows, copiedRows, unconfirmedRows, sentByHandRows] = await Promise.all([
     db
       .prepare(
         `SELECT ${PROSPECT_THREAD_COLUMNS} FROM prospect_threads
          WHERE state = 'm1_pendiente' AND m1_registered_at IS NULL
+           AND m1_sent_by_hand_at IS NULL
          ORDER BY ${M1_DRAFT_ORDER} IS NULL ASC,
                   ${M1_DRAFT_ORDER} ASC,
                   ${M1_DRAFT_ID} ASC,
@@ -1433,6 +1446,7 @@ export async function prospectM1Queue(
         `SELECT ${PROSPECT_THREAD_COLUMNS} FROM prospect_threads
          WHERE state = 'm1_pendiente' AND m1_registered_at IS NOT NULL
            AND m1_registered_at > ?
+           AND m1_sent_by_hand_at IS NULL
          ORDER BY m1_registered_at ASC, lead_id ASC`,
       )
       .bind(cutoff)
@@ -1442,18 +1456,30 @@ export async function prospectM1Queue(
     db
       .prepare(
         `SELECT ${PROSPECT_THREAD_COLUMNS} FROM prospect_threads
-         WHERE state = 'm1_sin_confirmar'
-            OR (state = 'm1_pendiente' AND m1_registered_at IS NOT NULL
-                AND m1_registered_at <= ?)
+         WHERE m1_sent_by_hand_at IS NULL
+           AND (state = 'm1_sin_confirmar'
+                OR (state = 'm1_pendiente' AND m1_registered_at IS NOT NULL
+                    AND m1_registered_at <= ?))
          ORDER BY COALESCE(m1_registered_at, created_at) ASC, lead_id ASC`,
       )
       .bind(cutoff)
+      .all<ProspectThreadDetailRow>(),
+    // Marked as written by hand: open, out of every M1 queue, and listed so the
+    // mark can be undone.
+    db
+      .prepare(
+        `SELECT ${PROSPECT_THREAD_COLUMNS} FROM prospect_threads
+         WHERE m1_sent_by_hand_at IS NOT NULL AND state = 'm1_pendiente'
+           AND igsid IS NULL
+         ORDER BY m1_sent_by_hand_at DESC, lead_id ASC`,
+      )
       .all<ProspectThreadDetailRow>(),
   ]);
 
   const pending = pendingRows.results.map(toProspectThreadDetail);
   const copied = copiedRows.results.map(toProspectThreadDetail);
   const unconfirmed = unconfirmedRows.results.map(toProspectThreadDetail);
+  const sentByHand = sentByHandRows.results.map(toProspectThreadDetail);
   const texts = await latestM1Texts(
     db,
     [...pending, ...copied, ...unconfirmed].map((t) => t.leadId),
@@ -1467,6 +1493,7 @@ export async function prospectM1Queue(
     pending: pending.map(withText),
     copied: copied.map(withText),
     unconfirmed: unconfirmed.map(withText),
+    sentByHand,
   };
 }
 
@@ -1671,6 +1698,62 @@ export async function retryProspectM1(
            m1_registered_at = NULL, updated_at = ?
        WHERE lead_id = ? AND igsid IS NULL
          AND state IN ('m1_pendiente', 'm1_sin_confirmar')`,
+    )
+    .bind(now, leadId)
+    .run();
+
+  return (result.meta.changes ?? 0) > 0;
+}
+
+/**
+ * «Ya le escribí» (S5): the M1 went out from the phone without being copied, so
+ * the thread leaves every M1 queue without closing.
+ *
+ * The state stays `m1_pendiente` — a later echo or inbound can still enroll the
+ * thread — and `m1_sin_confirmar` becomes `m1_pendiente` with the mark, because
+ * whatever was copied before is not what the lead received. Closed and enrolled
+ * threads are refused untouched. A second press is the same mark, not a new
+ * write, so neither the timestamp nor `updated_at` moves.
+ */
+export async function markProspectM1SentByHand(
+  db: D1Database,
+  leadId: string,
+  now = Date.now(),
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE prospect_threads
+       SET state = 'm1_pendiente', m1_sent_by_hand_at = ?, updated_at = ?
+       WHERE lead_id = ? AND igsid IS NULL
+         AND state IN ('m1_pendiente', 'm1_sin_confirmar')
+         AND m1_sent_by_hand_at IS NULL`,
+    )
+    .bind(now, now, leadId)
+    .run();
+  if ((result.meta.changes ?? 0) > 0) return true;
+
+  const already = await db
+    .prepare(
+      `SELECT 1 AS ok FROM prospect_threads
+       WHERE lead_id = ? AND igsid IS NULL AND m1_sent_by_hand_at IS NOT NULL
+         AND state IN ('m1_pendiente', 'm1_sin_confirmar')`,
+    )
+    .bind(leadId)
+    .first<{ ok: number }>();
+  return already !== null;
+}
+
+/** «Deshacer» on «Escritos a mano»: the thread returns to the M1 queues. */
+export async function clearProspectM1SentByHand(
+  db: D1Database,
+  leadId: string,
+  now = Date.now(),
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE prospect_threads SET m1_sent_by_hand_at = NULL, updated_at = ?
+       WHERE lead_id = ? AND igsid IS NULL AND state = 'm1_pendiente'
+         AND m1_sent_by_hand_at IS NOT NULL`,
     )
     .bind(now, leadId)
     .run();
@@ -1978,7 +2061,7 @@ export async function prospectWork(
   const { results } = await db
     .prepare(
       `SELECT t.lead_id, t.ig_user_id, t.igsid, t.handle, t.name, t.nicho, t.state, t.m1_sha,
-              t.m1_registered_at, t.version, t.last_inbound_at, t.last_outbound_at,
+              t.m1_registered_at, t.m1_sent_by_hand_at, t.version, t.last_inbound_at, t.last_outbound_at,
               t.enrolled_at, t.touch_done_at, t.followup_sent_at, t.close_reason,
               t.close_category, t.close_phrase,
               t.profile_summary, t.profile_read_at, t.created_at, t.updated_at,

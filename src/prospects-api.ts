@@ -229,6 +229,9 @@ function presentThread(t: db.ProspectThreadDetail) {
     state: t.state,
     m1_sha: t.m1Sha,
     m1_registered_at: t.m1RegisteredAt,
+    // «Ya le escribí» (S5): when the M1 was marked as written by hand, so the
+    // Sheet and the board can show why the thread left the M1 queues.
+    m1_sent_by_hand_at: t.m1SentByHandAt,
     version: t.version,
     last_inbound_at: t.lastInboundAt,
     last_outbound_at: t.lastOutboundAt,

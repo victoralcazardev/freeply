@@ -15,6 +15,7 @@ function T(o: any = {}) {
   return {
     leadId: "lead-1", igUserId: "ig", igsid: null, handle: "lead_1", name: "Ana",
     nicho: "nicho", state: "enrolled", m1Sha: null, m1RegisteredAt: NOW - 2 * HOUR,
+    m1SentByHandAt: null,
     version: 1, lastInboundAt: NOW - 21 * HOUR, lastOutboundAt: NOW - 22 * HOUR, ...o,
   };
 }
@@ -35,7 +36,7 @@ function M(o: any = {}) {
 function data(over: any = {}) {
   return {
     host: "freeply.test", now: NOW,
-    pending: [], copied: [], unconfirmed: [], followups: [], drafts: [], manual: [],
+    pending: [], copied: [], unconfirmed: [], sentByHand: [], followups: [], drafts: [], manual: [],
     overdue: [], justCopied: null, ...over,
   } as any;
 }
@@ -332,7 +333,7 @@ describe("probe: DECK_SCRIPT behaviour", () => {
 
     const { root, focus } = harness(page);
     const sections = root.querySelectorAll("section[data-queue]");
-    expect(sections.length).toBe(6);
+    expect(sections.length).toBe(7);
     const visible = sections.filter((s) => !s.hidden);
     expect(visible.map((s) => s.getAttribute("data-queue"))).toEqual(["drafts"]);
     const cards = visible[0].querySelectorAll("[data-card]");

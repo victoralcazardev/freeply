@@ -23,7 +23,7 @@ import type { ProspectBlockCode, ProspectSendOutcome } from "./prospects-send";
  * Those have no CSRF token of their own — the barrier is the `HttpOnly`,
  * `SameSite=Lax` session cookie, which a cross-site form POST does not carry.
  *
- * The page is a plain list of six queues first and a one-card-at-a-time deck
+ * The page is a plain list of seven queues first and a one-card-at-a-time deck
  * second: the scripts at the bottom hide every queue and every card but one, and
  * the switch is presentation only. A phone that never runs them still gets every
  * queue and every card, and every button posts the same form it always did.
@@ -307,6 +307,9 @@ export async function handleProspectsPage(
     return copyM1(env, field("lead_id"), String(form.get("text") ?? "").trim());
   }
   if (url.pathname === "/prospects/m1/retry") return retryM1(env, field("lead_id"));
+  if (url.pathname === "/prospects/m1/sent-by-hand") {
+    return markM1SentByHand(env, field("lead_id"), field("action"));
+  }
   if (url.pathname === "/prospects/drafts") {
     return decideDraft(env, field("draft_id"), field("action"), String(form.get("text") ?? ""));
   }
@@ -345,6 +348,7 @@ async function render(env: Env, url: URL): Promise<Response> {
     pending: m1.pending,
     copied: m1.copied,
     unconfirmed: m1.unconfirmed,
+    sentByHand: m1.sentByHand,
     followups,
     drafts,
     manual,
@@ -428,6 +432,36 @@ async function markFollowup(env: Env, leadId: string, action: string): Promise<R
   return redirect(`/prospects?status=${encodeURIComponent(FOLLOWUP_DONE[action])}`);
 }
 
+/** «Ya le escribí»: the thread leaves every M1 queue without closing (S5). */
+const SENT_BY_HAND_DONE =
+  "Marcado como escrito a mano: sale de las colas de M1 sin cerrar el hilo.";
+const SENT_BY_HAND_UNDONE = "Deshecho: el hilo vuelve a las colas de M1.";
+const SENT_BY_HAND_REFUSED = "Ese hilo ya no está esperando un M1.";
+
+/**
+ * «Ya le escribí» and «Deshacer» on the M1 queues.
+ *
+ * It records that the first message went out from the phone without being
+ * copied, so the thread stops asking for the same M1 again. Neither button sends
+ * anything and neither closes the thread: the state stays `m1_pendiente`, so a
+ * later echo or inbound can still enroll it. Closed and enrolled threads are
+ * refused, and a repeated mark is the same apunte instead of a new write.
+ */
+async function markM1SentByHand(env: Env, leadId: string, action: string): Promise<Response> {
+  if (leadId === "") return problem(SENT_BY_HAND_REFUSED);
+
+  if (action === "undo") {
+    const cleared = await db.clearProspectM1SentByHand(env.DB, leadId, Date.now());
+    if (!cleared) return problem(SENT_BY_HAND_REFUSED);
+    return redirect(`/prospects?status=${encodeURIComponent(SENT_BY_HAND_UNDONE)}`);
+  }
+  if (action !== "" && action !== "sent") return problem("Acción desconocida.");
+
+  const marked = await db.markProspectM1SentByHand(env.DB, leadId, Date.now());
+  if (!marked) return problem(SENT_BY_HAND_REFUSED);
+  return redirect(`/prospects?status=${encodeURIComponent(SENT_BY_HAND_DONE)}`);
+}
+
 /** "Reintentar": back to the send queue with nothing registered. */
 async function retryM1(env: Env, leadId: string): Promise<Response> {
   const retried = leadId !== "" && (await db.retryProspectM1(env.DB, leadId));
@@ -483,6 +517,8 @@ export interface ProspectsPageData {
   /** Copied less than 30 min ago: waiting for an echo that may still arrive. */
   copied: db.ProspectM1Item[];
   unconfirmed: db.ProspectM1Item[];
+  /** Marked «Ya le escribí»: out of every M1 queue, open, listed to undo (S5). */
+  sentByHand: db.ProspectThreadDetail[];
   /** Enrolled threads with no inbound, and the step due now (T19). */
   followups: db.ProspectFollowupItem[];
   drafts: db.ProspectQueueItem[];
@@ -495,8 +531,8 @@ export interface ProspectsPageData {
   error?: string;
 }
 
-/** The six queues, by the name the deck and its switcher use for them. */
-type QueueKey = "drafts" | "m1" | "unconfirmed" | "copied" | "followups" | "manual";
+/** The seven queues, by the name the deck and its switcher use for them. */
+type QueueKey = "drafts" | "m1" | "unconfirmed" | "copied" | "followups" | "manual" | "sentbyhand";
 
 interface QueueSection {
   key: QueueKey;
@@ -526,6 +562,7 @@ const URGENT_FIRST: readonly QueueKey[] = [
   "m1",
   "followups",
   "copied",
+  "sentbyhand",
 ];
 
 export function prospectsPage(d: ProspectsPageData): Response {
@@ -588,6 +625,15 @@ export function prospectsPage(d: ProspectsPageData): Response {
         d.manual.map((item) => manualCard(item, d.now)).join(""),
       empty: "Nada para enviar a mano.",
     },
+    {
+      key: "sentbyhand",
+      id: "escritos-a-mano",
+      title: "Escritos a mano",
+      blurb: "Marcados como ya escritos",
+      count: d.sentByHand.length,
+      cards: d.sentByHand.map((thread) => sentByHandCard(thread, d.now)).join(""),
+      empty: "Ningún hilo marcado como escrito a mano.",
+    },
   ];
 
   const byKey = new Map(sections.map((section) => [section.key, section]));
@@ -627,6 +673,49 @@ const empty = (text: string) => `<div class="card muted">${esc(text)}</div>`;
 const chatUrl = (handle: string) => `https://ig.me/m/${encodeURIComponent(handle)}`;
 
 const title = (name: string | null, handle: string) => esc(name ?? `@${handle}`);
+
+/**
+ * «Ya le escribí» (S5): the first message went out from the phone without being
+ * copied, so the thread leaves every M1 queue without closing. Only open threads
+ * the webhook never enrolled have an M1 still pending — anything else is not a
+ * card this button belongs on.
+ */
+function sentByHandForm(thread: db.ProspectThreadDetail): string {
+  if (thread.igsid !== null) return "";
+  if (thread.state !== "m1_pendiente" && thread.state !== "m1_sin_confirmar") return "";
+  return `<form class="sent-by-hand" method="post" action="/prospects/m1/sent-by-hand">
+    <input type="hidden" name="lead_id" value="${esc(thread.leadId)}">
+    <input type="hidden" name="action" value="sent">
+    <div class="actions"><button type="submit">Ya le escribí</button></div>
+  </form>
+  <p class="fine">Si ya le escribiste desde el móvil sin copiar el texto, márcalo: el hilo
+    sale de las colas de M1 sin cerrarse.</p>`;
+}
+
+/** One thread in "Escritos a mano": out of every M1 queue, still open. */
+function sentByHandCard(thread: db.ProspectThreadDetail, now: number): string {
+  const sub = [thread.nicho ?? "",
+    thread.m1SentByHandAt ? `marcado hace ${ago(now - thread.m1SentByHandAt)}` : ""]
+    .filter((part) => part !== "").join(" · ");
+  return `<div class="card" data-card>
+    ${whoBlock({
+      name: thread.name,
+      handle: thread.handle,
+      sub: esc(sub),
+      chip: tag("Escrito a mano", "on"),
+    })}
+    <div class="say">
+      <p class="bubble">Marcado como ya escrito desde el móvil. Sigue abierto y fuera de las
+        colas de M1; «Deshacer» lo devuelve a la cola que le toque.</p>
+    </div>
+    <form method="post" action="/prospects/m1/sent-by-hand">
+      <input type="hidden" name="lead_id" value="${esc(thread.leadId)}">
+      <input type="hidden" name="action" value="undo">
+      <div class="actions"><button type="submit">Deshacer</button></div>
+    </form>
+    ${closeButton(thread.leadId)}
+  </div>`;
+}
 
 /** "No le interesa" (L62), on every card that still holds a thread. */
 function closeButton(leadId: string): string {
@@ -747,6 +836,7 @@ function m1Card(item: db.ProspectM1Item, now: number, i: number, total: number):
     <p class="fine">«Copiar» copia este texto en el mismo toque y lo registra: el hilo se
       reconoce solo cuando llega el eco de ese texto exacto. Si lo cambias después, vuelve a
       copiarlo.</p>
+    ${sentByHandForm(thread)}
     <details class="mini">
       <summary>Sugerencia antes de enviar</summary>
       <p class="small muted">Opcional: síguela y comenta o responde a una story ≥24 h antes. Nada lo
@@ -780,6 +870,7 @@ function copiedWaitingCard(item: db.ProspectM1Item, now: number): string {
         : `<p class="fine">Sin texto registrado.</p>`}
       <p class="fine">Si el móvil no lo copió, mantén pulsado el texto y «Pegar».</p>
     </details>
+    ${sentByHandForm(thread)}
     ${closeButton(thread.leadId)}
   </div>`;
 }
@@ -809,6 +900,7 @@ function unconfirmedCard(item: db.ProspectM1Item, now: number): string {
         <a class="btn" href="${esc(chatUrl(thread.handle))}" target="_blank" rel="noopener">Abrir chat</a>
       </div>
     </form>
+    ${sentByHandForm(thread)}
     ${closeButton(thread.leadId)}
   </div>`;
 }

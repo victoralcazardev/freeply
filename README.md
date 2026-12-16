@@ -383,7 +383,7 @@ is the only enrollment; nothing is matched by handle, prefix or timing.
 | `POST /api/prospects/threads/close` | Close any open thread by hand (`lead_id`, `reason` = `no_interesa`/`fuera_de_nicho`/`no_reply`/`otro`; optional `category` one of `no_le_interesa_ahora`/`dinero`/`tiempo`/`desconfianza`/`fuera_de_nicho`/`ya_tiene_agencia`/`sin_respuesta`/`otro` and `phrase`, a short quote in the lead's words of at most 200 bytes). Sets `state: closed`, `close_reason`, `close_category` and `close_phrase` and invalidates its `waiting`/`approved` drafts. A `category` outside the list is a 400, never defaulted; both detail fields are null when absent. Answers 200 `{closed: true, thread}`; the same reason again is 200 `{closed: false}`, a different one is 409 `thread_closed`, and an unknown lead is 404 |
 | `POST /api/prospects/drafts` | Leave a draft for the mobile page (`draft_id`, `lead_id`, `kind` = `m1`/`reply`, `text`, `base_version`; optional `stage`, `variant_id`, and for rejection replies `category` one of the close categories above plus `phrase`, at most 200 bytes). Idempotent by `draft_id`: the same payload answers 200 `created: false`, a changed one (including `category`/`phrase`) is 409 `draft_conflict`; an unknown or non-string `category` is a 400, never defaulted |
 | `GET /api/prospects/work?limit=` | Enrolled threads whose latest message is the lead's, oldest wait first (limit 1–100, default 50), each with `expiring` from 20 h and `expired` past 24 h |
-| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at`, `close_reason`, `close_category` and `close_phrase`), message metadata, drafts (including any `close_category`/`close_phrase`) and `account_health` (`since` is epoch ms; 0 means all) |
+| `GET /api/prospects/export?since=` | Threads (including `enrolled_at`, `touch_done_at`, `followup_sent_at`, `close_reason`, `close_category`, `close_phrase` and `m1_sent_by_hand_at`), message metadata, drafts (including any `close_category`/`close_phrase`) and `account_health` (`since` is epoch ms; 0 means all) |
 
 **`account_health` is the sending account's health, once per export.**
 `{"needs_reconnect", "reason", "token_expires_at", "webhook_subscribed", "checked_at"}`.
@@ -450,7 +450,7 @@ behind it. Nothing on this path sends by API: a second unprompted DM is what get
 account restricted. An inbound from the lead at any moment takes the thread out
 of the queue, and a mark that arrives after that is refused rather than overwriting it.
 
-`/prospects` is the companion page: the five queues over the same threads, behind the
+`/prospects` is the companion page: the seven queues over the same threads, behind the
 dashboard session, for the sessions on a phone.
 
 **The M1 send queue only holds threads that were never copied.** It is ordered by when
@@ -464,6 +464,18 @@ back-forward-cache restore. M1 text keeps its line breaks in the editable box, i
 clipboard and in any preview (`white-space: pre-wrap`); registration still compares the
 normalized text, so an echo with the same line breaks or with them collapsed to spaces
 enrolls the same thread.
+
+**«Ya le escribí» takes a thread out of every M1 queue without closing it.** When the first
+message went out from the phone without pressing `Copiar`, no text was registered and the
+thread stayed in `M1 por enviar` asking for the same M1 again. The button (`POST
+/prospects/m1/sent-by-hand`) is on the `M1 por enviar`, `Copiados` and `M1 sin confirmar`
+cards: it writes `m1_sent_by_hand_at` and leaves the state at `m1_pendiente` — a later echo
+or inbound can still enroll it — with `m1_sin_confirmar` moving back to `m1_pendiente`.
+Marked threads are listed in `Escritos a mano` with a `Deshacer` that clears the mark and
+returns the thread to the queue its registration belongs to; a repeated press is the same
+mark and writes nothing. Closed and enrolled threads are refused untouched. Registering an
+M1 on a marked thread still works (`expected-m1` keeps its rules) and leaves the mark in
+place until it is undone. `m1_sent_by_hand_at` is in the export.
 
 **No form on `/prospects` is ever re-posted by that reload.** Every queue `POST` answers
 `303` to a `GET`: `Copiar` lands on `/prospects?copied=<lead_id>` (the notice and the exact
