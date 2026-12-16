@@ -617,6 +617,98 @@ export async function enrolledThreadByIgsid(
   return row ? toProspectThread(row) : null;
 }
 
+/** Whether the account has any thread still open, so an inbound may need to enroll one. */
+export async function hasOpenProspectThreads(
+  db: D1Database,
+  igUserId: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS ok FROM prospect_threads
+       WHERE ig_user_id = ? AND state != 'closed'
+       LIMIT 1`,
+    )
+    .bind(igUserId)
+    .first<{ ok: number }>();
+
+  return row !== null;
+}
+
+/**
+ * The un-enrolled M1 threads on this account whose handle matches, case-insensitively.
+ *
+ * The inbound handler enrolls only when exactly one comes back: two leads with
+ * the same handle are not evidence of which one wrote.
+ */
+export async function pendingProspectThreadsByHandle(
+  db: D1Database,
+  igUserId: string,
+  handle: string,
+): Promise<ProspectThread[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT lead_id, ig_user_id, igsid, handle, state, m1_sha, version
+       FROM prospect_threads
+       WHERE ig_user_id = ? AND LOWER(handle) = ?
+         AND state IN ('m1_pendiente', 'm1_sin_confirmar')
+         AND igsid IS NULL
+       ORDER BY lead_id`,
+    )
+    .bind(igUserId, handle)
+    .all<ProspectThreadRow>();
+
+  return results.map(toProspectThread);
+}
+
+/**
+ * Enrolls a pending or unconfirmed thread from a reply whose sender username
+ * matched its handle, without inventing the M1 that prompted the reply.
+ *
+ * The update is conditioned on the state and version read before it, and on
+ * no other thread on the account already holding this IGSID (the unique index
+ * `(ig_user_id, igsid)` is the backstop). `enrolled_at` is the inbound's own
+ * timestamp — the earliest fact this path has. The message itself is stored by
+ * `recordProspectInbound`, the same path an already-enrolled reply takes.
+ */
+export async function enrollProspectThreadFromInbound(
+  db: D1Database,
+  t: {
+    leadId: string;
+    igUserId: string;
+    igsid: string;
+    expectedVersion: number;
+    enrolledAt: number;
+  },
+): Promise<boolean> {
+  const now = Date.now();
+  const result = await db
+    .prepare(
+      `UPDATE prospect_threads
+       SET igsid = ?, state = 'enrolled', version = version + 1,
+           enrolled_at = ?, updated_at = ?
+       WHERE lead_id = ? AND ig_user_id = ? AND version = ?
+         AND state IN ('m1_pendiente', 'm1_sin_confirmar')
+         AND igsid IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM prospect_threads x
+           WHERE x.ig_user_id = ? AND x.igsid = ?
+         )`,
+    )
+    .bind(
+      t.igsid,
+      t.enrolledAt,
+      now,
+      t.leadId,
+      t.igUserId,
+      t.expectedVersion,
+      t.igUserId,
+      t.igsid,
+    )
+    .run();
+
+  return (result.meta.changes ?? 0) > 0;
+}
+
 /**
  * Enrolls the matched pending thread and stores the M1 echo as one step.
  *

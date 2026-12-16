@@ -1,5 +1,6 @@
 import * as db from "./db";
 import type { Env } from "./index";
+import { getUsernameByIgsid } from "./instagram";
 import {
   prospectClaimKey,
   sendProspectDraft,
@@ -191,8 +192,9 @@ export function extractProspectEvents(payload: ProspectWebhookPayload): Prospect
  * Enrollment fails closed: an echo enrolls only when its normalized text hash
  * matches exactly one pending M1 for that account. Zero or several matches write
  * nothing, and the only log is a content-free counter — never the text, the
- * sender, or a lead id. An inbound message from anyone not already enrolled is
- * compared and dropped in memory, with no row and no log.
+ * sender, or a lead id. An inbound message from an unknown peer can enroll the
+ * one pending/unconfirmed thread whose handle is the sender's username (S6),
+ * looked up once and failing closed; anything else is dropped with no row.
  *
  * Each event stands on its own: a write that errors on one of them must not take
  * the rest of the delivery with it, or one D1 hiccup silently loses every
@@ -209,7 +211,7 @@ export async function handleProspectEvents(
   for (const event of events) {
     try {
       if (event.echo) await handleEcho(event, env);
-      else await handleInbound(event, env.DB);
+      else await handleInbound(event, env);
     } catch {
       failed += 1;
     }
@@ -580,12 +582,11 @@ export async function approveProspectDraft(
   return { ok: true, send };
 }
 
-async function handleInbound(event: ProspectEvent, d1: D1Database): Promise<void> {
-  // This comparison is the entire privacy boundary (S11): an id that is not in
-  // an enrolled thread is discarded here, before storage, logging, or any lookup.
-  const thread = await db.enrolledThreadByIgsid(d1, event.igUserId, event.peerId);
-  if (!thread) return;
-
+async function storeInbound(
+  d1: D1Database,
+  thread: { leadId: string; igUserId: string },
+  event: ProspectEvent,
+): Promise<void> {
   await db.recordProspectInbound(d1, {
     leadId: thread.leadId,
     igUserId: thread.igUserId,
@@ -594,4 +595,58 @@ async function handleInbound(event: ProspectEvent, d1: D1Database): Promise<void
     text: event.text,
     sentAt: event.timestamp,
   });
+}
+
+/** Normalizes a username the same way `POST /api/prospects/threads` normalizes handles. */
+function normalizeHandle(username: string): string | null {
+  const handle = username.trim().replace(/^@+/, "").toLowerCase();
+  return /^[a-z0-9._]{1,30}$/.test(handle) ? handle : null;
+}
+
+async function handleInbound(event: ProspectEvent, env: Env): Promise<void> {
+  const d1 = env.DB;
+
+  // An id already on an enrolled thread takes the ordinary storage path and
+  // never asks Meta who it is.
+  const thread = await db.enrolledThreadByIgsid(d1, event.igUserId, event.peerId);
+  if (thread) {
+    await storeInbound(d1, thread, event);
+    return;
+  }
+
+  // S6: a reply from an unknown peer can enroll the pending thread whose handle
+  // is their username, once Meta's User Profile API gives us that username. It
+  // only exists after the person writes to the account (consent); the API is
+  // called once, only when the account has open threads, and every failure
+  // fails closed with a content-free line.
+  if (!(await db.hasOpenProspectThreads(d1, event.igUserId))) return;
+
+  const token = await db.getAccountToken(d1, env.ENCRYPTION_KEY, event.igUserId);
+  if (!token) {
+    console.log("prospect inbound: profile unavailable");
+    return;
+  }
+
+  const username = await getUsernameByIgsid(event.peerId, token);
+  const handle = username === null ? null : normalizeHandle(username);
+  if (handle === null) {
+    console.log("prospect inbound: profile unavailable");
+    return;
+  }
+
+  const matches = await db.pendingProspectThreadsByHandle(d1, event.igUserId, handle);
+  if (matches.length !== 1) return;
+  const matched = matches[0];
+
+  const enrolled = await db.enrollProspectThreadFromInbound(d1, {
+    leadId: matched.leadId,
+    igUserId: matched.igUserId,
+    igsid: event.peerId,
+    expectedVersion: matched.version,
+    enrolledAt: event.timestamp,
+  });
+  if (!enrolled) return;
+
+  await storeInbound(d1, matched, event);
+  console.log("prospect inbound: enrolled");
 }

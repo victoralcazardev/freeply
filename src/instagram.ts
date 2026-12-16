@@ -362,6 +362,39 @@ export async function getMe(accessToken: string): Promise<Me | null> {
   }
 }
 
+/**
+ * The Instagram username behind an IGSID, via Meta's User Profile API.
+ *
+ * Only usable once the person has messaged the account (consent): a
+ * `User consent is required` error, a missing username, a timeout or any
+ * failure reads as null and the caller fails closed. One request, no retry —
+ * the webhook path cannot spend its 200 on a loop for a stranger.
+ */
+export async function getUsernameByIgsid(
+  igsid: string,
+  accessToken: string,
+): Promise<string | null> {
+  const url = new URL(`${GRAPH_HOST}/${API_VERSION}/${encodeURIComponent(igsid)}`);
+  url.searchParams.set("fields", "username");
+  url.searchParams.set("access_token", accessToken);
+
+  let res: Response;
+  try {
+    res = await fetch(url);
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  try {
+    const d = (await res.json()) as { username?: unknown };
+    if (typeof d.username !== "string") return null;
+    const username = d.username.trim();
+    return username ? username : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface MediaStats {
   reach: number | null;
   likes: number | null;

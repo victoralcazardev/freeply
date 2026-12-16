@@ -373,8 +373,20 @@ registered, so a thread nobody registered has no address through which it could 
 reached. `igsid` (the id Meta gives the recipient) never appears in a response: it is how
 the webhook recognises a lead, not something a client needs.
 
-A thread is inert until the exact echo of the copied M1 comes back on the webhook. That
-is the only enrollment; nothing is matched by handle, prefix or timing.
+A thread is inert until its M1 echo comes back on the webhook, or until the lead writes
+back from an IGSID whose Instagram username matches the thread's handle. The echo still
+enrolls only on the copied M1 text (exact, or tolerantly retouched); the inbound path is
+the sender's side (S6). For an account with open prospect threads, an inbound from an
+IGSID that is not enrolled looks up `GET /<IGSID>?fields=username` once through Meta's
+User Profile API, normalizes the username like a handle, and enrolls the one
+`m1_pendiente`/`m1_sin_confirmar` thread on that account with that handle and no IGSID
+(hand-marked or not). Meta only answers that lookup after the person has messaged the
+account (consent); any error, consent refusal, timeout, missing username, zero or
+multiple handle matches, or an IGSID already on another thread discards the event with
+no write, and failures log only a content-free line. An echo cannot use this path — the
+person has not written yet when our own M1 comes back — and neither can a story reply or
+an already-enrolled peer. The inbound message is stored on the ordinary enrolled path,
+with no invented outbound M1 row.
 
 | Route | Does |
 |---|---|
@@ -428,8 +440,9 @@ past is refused rather than sent. Nothing sends a draft on its own.
 
 **The follow-up of an M1 nobody answered is two manual steps and a close.** An enrolled
 thread with no inbound message is in the page's `Seguimientos` queue, and the days are
-counted from `enrolled_at` — the M1 echo's own timestamp, written when the echo enrolls
-the thread (the migration backfills it for the threads that enrolled earlier). From day 3
+counted from `enrolled_at` — the M1 echo's own timestamp (or the reply's timestamp when
+that enrolled the thread), written when the thread enrolls (the migration backfills it
+for the threads that enrolled earlier). From day 3
 the queue offers a touch without a DM (comment on a post or reply to a story); from day 7
 one short follow-up DM, written and sent by hand from the phone and only copied by the
 page, is added **beside** the touch and not instead of it: an unmarked touch stays in the
@@ -501,9 +514,12 @@ scheduled fourteen-day close keeps the same invariant from the other side: a sen
 on a closed thread retires its draft instead of putting it back in `waiting`.
 
 **How proven it is.** The echo enrollment was observed against live Meta (a DM sent from
-the phone came back with the recipient's IGSID). The rest of this flow — the API, the page,
-the follow-up queue and the approval-and-send path — is implemented and covered by the
-test suite but has not yet carried a real conversation end to end.
+the phone came back with the recipient's IGSID). The inbound handle enrollment (S6) is
+implemented and covered by the test suite but has not been exercised against live Meta
+yet — the User Profile API lookup needs a deployed account and a real reply to confirm
+consent and the endpoint. The rest of this flow — the API, the page, the follow-up queue
+and the approval-and-send path — is implemented and covered by the test suite but has not
+yet carried a real conversation end to end.
 
 ## Things Meta doesn't tell you
 

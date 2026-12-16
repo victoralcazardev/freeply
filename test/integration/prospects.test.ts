@@ -139,10 +139,11 @@ interface ThreadSeed {
   igsid?: string | null;
   handle?: string;
   name?: string | null;
-  state?: "m1_pendiente" | "enrolled";
+  state?: "m1_pendiente" | "m1_sin_confirmar" | "enrolled" | "closed";
   m1?: string;
   /** `null` seeds an armed thread that predates the copied text (JD-B-002). */
   m1CopiedText?: string | null;
+  m1SentByHandAt?: number | null;
   version?: number;
 }
 
@@ -155,9 +156,9 @@ async function threadStatement(over: ThreadSeed) {
   return env.DB.prepare(
     `INSERT INTO prospect_threads
        (lead_id, ig_user_id, igsid, handle, name, nicho, state, m1_sha,
-        m1_copied_text, m1_registered_at, version, last_inbound_at,
-        last_outbound_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        m1_copied_text, m1_registered_at, m1_sent_by_hand_at, version,
+        last_inbound_at, last_outbound_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
   ).bind(
     over.leadId ?? "lead-1",
     over.igUserId ?? IG_USER_ID,
@@ -167,7 +168,8 @@ async function threadStatement(over: ThreadSeed) {
     state,
     await textSha(m1),
     over.m1CopiedText === undefined ? m1 : over.m1CopiedText,
-    state === "m1_pendiente" ? now : null,
+    state === "m1_pendiente" || state === "m1_sin_confirmar" ? now : null,
+    over.m1SentByHandAt ?? null,
     over.version ?? (state === "enrolled" ? 1 : 0),
     state === "enrolled" ? now : null,
     now,
@@ -243,6 +245,44 @@ function expectNoSecrets(lines: string[], secrets: string[]) {
   for (const secret of secrets) expect(joined).not.toContain(secret);
 }
 
+interface ProfileCall {
+  url: string;
+}
+
+let profileCalls: ProfileCall[] = [];
+
+type ProfileReply =
+  | { username?: string | null; status?: number; body?: unknown }
+  | "network-error";
+
+/** Stubs the User Profile read and records every call made through it. */
+function stubUserProfile(reply: ProfileReply) {
+  profileCalls = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL | Request) => {
+      const url =
+        input instanceof URL
+          ? input.toString()
+          : input instanceof Request
+            ? input.url
+            : String(input);
+      profileCalls.push({ url });
+      if (reply === "network-error") throw new Error("network unavailable");
+      const status = reply.status ?? 200;
+      const body =
+        reply.body ??
+        (reply.username === undefined || reply.username === null
+          ? {}
+          : { username: reply.username });
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    }),
+  );
+}
+
 beforeEach(async () => {
   await env.DB.prepare(`DELETE FROM prospect_authorizations`).run();
   await env.DB.prepare(`DELETE FROM prospect_drafts`).run();
@@ -261,6 +301,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("M1 echo enrollment", () => {
@@ -878,13 +919,13 @@ describe("inbound prospect messages", () => {
   });
 
   /**
-   * Everything that is not a registered lead — friends, family, a lead who wrote
-   * first — is dropped in memory. Comparing the sender id is the whole check:
-   * no row, no log carrying text or ids, and no profile lookup.
+   * A sender whose handle matches no open pending thread is dropped with no
+   * row and no content in the log, even though the lookup itself has to run.
    */
-  it("drops an inbound from a peer that is not enrolled, without a row or a log", async () => {
+  it("drops an inbound whose handle matches no thread, without a row or a log", async () => {
     await seedThread({ state: "enrolled", igsid: "other-peer", version: 1, leadId: "other" });
-    await seedThread({ leadId: "lead-pending" });
+    await seedThread({ leadId: "lead-pending", handle: "pending.handle" });
+    stubUserProfile({ username: "nobody.here" });
     const lines = captureLogs();
 
     const text = "Mensaje de un amigo";
@@ -892,6 +933,7 @@ describe("inbound prospect messages", () => {
     const peer = "friend-igsid";
     await post(inbound({ peerId: peer, text, mid }));
 
+    expect(profileCalls).toHaveLength(1);
     expect(await thread("lead-pending")).toMatchObject({
       igsid: null,
       state: "m1_pendiente",
@@ -900,7 +942,7 @@ describe("inbound prospect messages", () => {
     expect(await thread("other")).toMatchObject({ igsid: "other-peer", version: 1 });
     expect(await messages()).toEqual([]);
     expect(lines.some((line) => line.includes("prospect"))).toBe(false);
-    expectNoSecrets(lines, [text, mid, peer, "lead-pending"]);
+    expectNoSecrets(lines, [text, mid, peer, "lead-pending", "nobody.here", "pending.handle"]);
   });
 
   /**
@@ -950,3 +992,320 @@ describe("inbound prospect messages", () => {
     expect(await messages()).toEqual([]);
   });
 });
+
+describe("inbound enrollment by handle (S6)", () => {
+  const AT = 1753300000456;
+
+  async function expectEnrolled(leadId: string, peerId: string, mid: string, text: string) {
+    expect(await thread(leadId)).toMatchObject({
+      igsid: peerId,
+      state: "enrolled",
+      version: 2,
+      lastInboundAt: AT,
+    });
+    expect(await messages()).toEqual([
+      {
+        mid,
+        leadId,
+        direction: "in",
+        origin: "webhook",
+        text,
+        sentAt: AT,
+      },
+    ]);
+    const work = await db.prospectWork(env.DB, 50);
+    const item = work.find((w) => w.thread.leadId === leadId);
+    expect(item, `thread ${leadId} missing from work`).toBeTruthy();
+    expect(item!.inbound).toMatchObject({
+      mid,
+      direction: "in",
+      origin: "webhook",
+      text,
+      sentAt: AT,
+    });
+  }
+
+  it("enrolls a hand-marked m1_pendiente thread whose handle matches the sender", async () => {
+    await seedThread({
+      leadId: "lead-marked",
+      handle: "marked.handle",
+      state: "m1_pendiente",
+      m1SentByHandAt: AT - 60_000,
+    });
+    stubUserProfile({ username: "marked.handle" });
+    const lines = captureLogs();
+    const text = "Hola, me interesa";
+    const mid = "mid_in_marked";
+    const peer = "peer-marked";
+
+    await post(inbound({ peerId: peer, text, mid, timestamp: AT }));
+
+    await expectEnrolled("lead-marked", peer, mid, text);
+    expect(profileCalls).toHaveLength(1);
+    const url = new URL(profileCalls[0].url);
+    expect(url.pathname).toContain(peer);
+    expect(url.searchParams.get("fields")).toBe("username");
+    expect(lines).toContain("prospect inbound: enrolled");
+    expectNoSecrets(lines, [
+      text,
+      mid,
+      peer,
+      "lead-marked",
+      "marked.handle",
+      "marked.handle",
+    ]);
+  });
+
+  it("enrolls an unmarked m1_pendiente thread, normalizing the username like a handle", async () => {
+    await seedThread({
+      leadId: "lead-pending",
+      handle: "mixed.case_1",
+      state: "m1_pendiente",
+      m1SentByHandAt: null,
+    });
+    stubUserProfile({ username: "  @Mixed.Case_1 " });
+    const lines = captureLogs();
+    const text = "Cuéntame más";
+    const mid = "mid_in_pending";
+    const peer = "peer-pending";
+
+    await post(inbound({ peerId: peer, text, mid, timestamp: AT }));
+
+    await expectEnrolled("lead-pending", peer, mid, text);
+    expect(lines).toContain("prospect inbound: enrolled");
+    expectNoSecrets(lines, [text, mid, peer, "lead-pending", "mixed.case_1"]);
+  });
+
+  it("enrolls an m1_sin_confirmar thread whose handle matches the sender", async () => {
+    await seedThread({
+      leadId: "lead-unconfirmed",
+      handle: "unconfirmed.handle",
+      state: "m1_sin_confirmar",
+    });
+    stubUserProfile({ username: "unconfirmed.handle" });
+    const lines = captureLogs();
+    const text = "Hola, cuéntame";
+    const mid = "mid_in_unconfirmed";
+    const peer = "peer-unconfirmed";
+
+    await post(inbound({ peerId: peer, text, mid, timestamp: AT }));
+
+    await expectEnrolled("lead-unconfirmed", peer, mid, text);
+    expect(lines).toContain("prospect inbound: enrolled");
+    expectNoSecrets(lines, [text, mid, peer, "lead-unconfirmed", "unconfirmed.handle"]);
+  });
+
+  it("discards an inbound whose username matches no pending thread", async () => {
+    await seedThread({ leadId: "lead-other", handle: "other.handle" });
+    stubUserProfile({ username: "stranger.handle" });
+    const lines = captureLogs();
+    const text = "Mensaje privado";
+    const mid = "mid_in_nomatch";
+    const peer = "peer-nomatch";
+
+    await post(inbound({ peerId: peer, text, mid, timestamp: AT }));
+
+    expect(profileCalls).toHaveLength(1);
+    expect(await thread("lead-other")).toMatchObject({
+      igsid: null,
+      state: "m1_pendiente",
+      version: 0,
+    });
+    expect(await messages()).toEqual([]);
+    expect(await db.prospectWork(env.DB, 50)).toEqual([]);
+    expectNoSecrets(lines, [text, mid, peer, "lead-other", "other.handle", "stranger.handle"]);
+  });
+
+  it("discards an inbound when two pending threads share the username", async () => {
+    await seedThread({ leadId: "lead-twin-a", handle: "twin.handle" });
+    await seedThread({
+      leadId: "lead-twin-b",
+      handle: "twin.handle",
+      state: "m1_sin_confirmar",
+    });
+    stubUserProfile({ username: "twin.handle" });
+    const lines = captureLogs();
+    const text = "Mensaje privado";
+    const mid = "mid_in_twins";
+    const peer = "peer-twins";
+
+    await post(inbound({ peerId: peer, text, mid, timestamp: AT }));
+
+    expect(profileCalls).toHaveLength(1);
+    for (const leadId of ["lead-twin-a", "lead-twin-b"]) {
+      expect(await thread(leadId)).toMatchObject({
+        igsid: null,
+        version: 0,
+      });
+    }
+    expect((await thread("lead-twin-a")).state).toBe("m1_pendiente");
+    expect((await thread("lead-twin-b")).state).toBe("m1_sin_confirmar");
+    expect(await messages()).toEqual([]);
+    expect(await db.prospectWork(env.DB, 50)).toEqual([]);
+    expectNoSecrets(lines, [text, mid, peer, "lead-twin-a", "lead-twin-b", "twin.handle"]);
+  });
+
+  const failures: Array<[string, ProfileReply]> = [
+    [
+      "consent error",
+      {
+        status: 400,
+        body: {
+          error: {
+            message: "User consent is required to access user profile",
+            code: 100,
+          },
+        },
+      },
+    ],
+    ["server error", { status: 500, body: { error: { message: "backend down" } } }],
+    ["rate limit", { status: 429, body: { error: { message: "too many calls" } } }],
+    ["missing username", { status: 200, body: { id: "3001881596673528" } }],
+    ["network failure", "network-error"],
+  ];
+
+  for (const [name, reply] of failures) {
+    it(`fails closed and logs a content-free line on ${name}`, async () => {
+      await seedThread({ leadId: "lead-fail", handle: "fail.handle" });
+      stubUserProfile(reply);
+      const lines = captureLogs();
+      const text = "Mensaje privado";
+      const mid = "mid_in_fail";
+      const peer = "peer-fail";
+
+      await post(inbound({ peerId: peer, text, mid, timestamp: AT }));
+
+      expect(profileCalls).toHaveLength(1);
+      expect(await thread("lead-fail")).toMatchObject({
+        igsid: null,
+        state: "m1_pendiente",
+        version: 0,
+      });
+      expect(await messages()).toEqual([]);
+      expect(await db.prospectWork(env.DB, 50)).toEqual([]);
+      expect(lines).toContain("prospect inbound: profile unavailable");
+      expectNoSecrets(lines, [
+        text,
+        mid,
+        peer,
+        "lead-fail",
+        "fail.handle",
+        "User consent is required",
+        "3001881596673528",
+      ]);
+    });
+  }
+
+  it("writes nothing when the IGSID already belongs to another thread", async () => {
+    await seedThread({
+      leadId: "lead-closed",
+      handle: "closed.handle",
+      igsid: PEER,
+      state: "closed",
+      version: 1,
+    });
+    await seedThread({ leadId: "lead-target", handle: "target.handle" });
+    stubUserProfile({ username: "target.handle" });
+    const lines = captureLogs();
+    const text = "Mensaje privado";
+    const mid = "mid_in_used_igsid";
+
+    await post(inbound({ peerId: PEER, text, mid, timestamp: AT }));
+
+    expect(profileCalls).toHaveLength(1);
+    expect(await thread("lead-target")).toMatchObject({
+      igsid: null,
+      state: "m1_pendiente",
+      version: 0,
+    });
+    expect(await thread("lead-closed")).toMatchObject({
+      igsid: PEER,
+      state: "closed",
+      version: 1,
+    });
+    expect(await messages()).toEqual([]);
+    expect(await db.prospectWork(env.DB, 50)).toEqual([]);
+    expectNoSecrets(lines, [
+      text,
+      mid,
+      PEER,
+      "lead-closed",
+      "lead-target",
+      "closed.handle",
+      "target.handle",
+    ]);
+  });
+
+  it("never calls the profile API for an echo from an unknown peer", async () => {
+    await seedThread({ leadId: "lead-echo", handle: "echo.handle" });
+    stubUserProfile({ username: "echo.handle" });
+    const lines = captureLogs();
+
+    await post(echo({ text: "Un texto distinto al M1", mid: "mid_echo_unknown", peerId: "peer-echo" }));
+
+    expect(profileCalls).toEqual([]);
+    expect(await thread("lead-echo")).toMatchObject({
+      igsid: null,
+      state: "m1_pendiente",
+      version: 0,
+    });
+    expect(await messages()).toEqual([]);
+    expect(lines).toContain("prospect echo: unmatched");
+  });
+
+  it("never calls the profile API for a reply from an already-enrolled IGSID", async () => {
+    await seedThread({
+      leadId: "lead-enrolled",
+      handle: "enrolled.handle",
+      state: "enrolled",
+      igsid: PEER,
+      version: 1,
+    });
+    stubUserProfile({ username: "enrolled.handle" });
+    const lines = captureLogs();
+    const text = "Hola de nuevo";
+    const mid = "mid_in_enrolled";
+
+    await post(inbound({ peerId: PEER, text, mid, timestamp: AT }));
+
+    expect(profileCalls).toEqual([]);
+    expect(await thread("lead-enrolled")).toMatchObject({
+      igsid: PEER,
+      state: "enrolled",
+      version: 2,
+      lastInboundAt: AT,
+    });
+    expect(await messages()).toEqual([
+      {
+        mid,
+        leadId: "lead-enrolled",
+        direction: "in",
+        origin: "webhook",
+        text,
+        sentAt: AT,
+      },
+    ]);
+    expectNoSecrets(lines, [text, mid, PEER, "lead-enrolled", "enrolled.handle"]);
+  });
+
+  it("never calls the profile API when the account has no open prospect threads", async () => {
+    await seedThread({
+      leadId: "lead-closed-only",
+      handle: "closed.handle",
+      igsid: PEER,
+      state: "closed",
+      version: 1,
+    });
+    stubUserProfile({ username: "closed.handle" });
+    const lines = captureLogs();
+    const text = "Mensaje privado";
+    const mid = "mid_in_closed_account";
+
+    await post(inbound({ peerId: "peer-new", text, mid, timestamp: AT }));
+
+    expect(profileCalls).toEqual([]);
+    expect(await messages()).toEqual([]);
+    expectNoSecrets(lines, [text, mid, "peer-new", "closed.handle"]);
+  });
+});
+
